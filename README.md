@@ -2,7 +2,7 @@
 
 A native Apple Silicon Mac window for the official YouTube Music site. The app uses the system WKWebView with a persistent profile for the site and requires macOS 14 or later.
 
-**Current compatibility blocker:** YouTube Music serves an unsupported-browser page to stock WKWebView, even when the navigation returns HTTP 200. In-app listening is blocked. Use **Open in Browser**, or use a separate Dock app via [Safari’s Add to Dock](https://support.apple.com/en-us/104996) or [Chrome’s YouTube Music install option](https://support.google.com/youtubemusic/answer/9231765?co=GENIE.Platform%3DDesktop#zippy=%2Cyoutube-music-installable-web-app).
+**Compatibility:** YouTube Music rejects WKWebView's default user agent because it lacks Safari's `Safari/` product token. Music Window sends the same user agent as Safari on this Mac, so the site serves the full app. If Google changes this, the app shows a compatibility screen with **Open in Browser**.
 
 ## Build and run
 
@@ -36,7 +36,7 @@ open -n -W --stdout "$log" 'target/bundle/Music Window.app' --args --smoke
 grep -Fx 'webview smoke passed' "$log"
 ```
 
-Smoke uses an isolated, nonpersistent store. Logs include the native toolbar, WebKit’s main-frame HTTP status and the compatibility result. The test fails on the unsupported-browser response above even though WebKit reports HTTP 200 and a commit. It requires network access and does not exercise sign-in or playback.
+Smoke uses an isolated, nonpersistent store. Logs include the native toolbar, WebKit’s main-frame HTTP status and the compatibility result. The test passes only when the real Music document finishes loading, and fails on the unsupported-browser response. It requires network access and does not exercise sign-in or playback.
 
 The fixture uses Python 3 and the same native adapter in a separately packaged app with its own bundle identifier. It needs a GUI login and does not contact YouTube:
 

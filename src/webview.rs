@@ -15,7 +15,7 @@ use objc2::{
 };
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{
-    MainThreadMarker, NSError, NSHTTPURLResponse, NSObjectProtocol, NSString, NSURL,
+    MainThreadMarker, NSError, NSHTTPURLResponse, NSObjectProtocol, NSProcessInfo, NSString, NSURL,
     NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain, NSURLErrorFailingURLErrorKey,
     NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE, NSURLRequest, ns_string,
 };
@@ -35,6 +35,22 @@ pub struct Browser {
     delegate: Retained<NavigationDelegate>,
 }
 
+/// WKWebView's default user agent stops at `(KHTML, like Gecko)`. YouTube Music serves its
+/// unsupported-browser page unless the `Safari/` product token that Safari itself appends is
+/// present, so declare the same tokens Safari sends for this system's WebKit.
+fn safari_user_agent() -> String {
+    let os = NSProcessInfo::processInfo().operatingSystemVersion();
+    // Safari shares the macOS version number from 26 onward; 18.6 is the last earlier line.
+    let version = if os.majorVersion >= 26 {
+        format!("{}.{}", os.majorVersion, os.minorVersion)
+    } else {
+        "18.6".into()
+    };
+    format!(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
+    )
+}
+
 impl Browser {
     pub fn build(
         window: &mut Window,
@@ -50,6 +66,7 @@ impl Browser {
         let popup_delegate = delegate.clone();
         let builder = WebViewBuilder::new()
             .with_autoplay(false)
+            .with_user_agent(safari_user_agent())
             .with_focused(false)
             .with_new_window_req_handler(move |_, _| {
                 popup_delegate.send(Event::PopupBlocked { user_link: false });
@@ -188,10 +205,11 @@ impl Browser {
             && !self.native.isHiddenOrHasHiddenAncestor()
             && frame.size.width > 0.
             && frame.size.height > 0.
-            && frame.origin.x >= bounds.origin.x
-            && frame.origin.y >= bounds.origin.y
-            && frame.origin.x + frame.size.width <= bounds.origin.x + bounds.size.width
-            && frame.origin.y + frame.size.height <= bounds.origin.y + bounds.size.height
+            // GPUI rounds the child frame outward by up to a point below the native toolbar.
+            && frame.origin.x >= bounds.origin.x - 1.
+            && frame.origin.y >= bounds.origin.y - 1.
+            && frame.origin.x + frame.size.width <= bounds.origin.x + bounds.size.width + 1.
+            && frame.origin.y + frame.size.height <= bounds.origin.y + bounds.size.height + 1.
     }
 }
 

@@ -4,7 +4,7 @@
 
 YouTube Music runs as the top-level official site at `https://music.youtube.com/` in one system WKWebView. The site owns Google sign-in, browse/search, library, queue, and playback. Rust owns the Mac window, native commands, WebView lifecycle, and recovery. The WebView stays alive during ordinary listening; the website data store outlives the app process.
 
-The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, user-agent override, or stream extraction. Opening the browser is a separate browsing session; signing in there does not sign in the app. If Google declines embedded sign-in, authenticated use remains a browser flow.
+The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, or stream extraction. The only identity change is the Safari product tokens described under the compatibility result. Opening the browser is a separate browsing session; signing in there does not sign in the app. If Google declines embedded sign-in, authenticated use remains a browser flow.
 
 ## Daily listening
 
@@ -32,8 +32,10 @@ The bundled vertical slice ran on an M5 Mac (macOS 27.2.1): the signed executabl
 
 An independent stock WKWebView probe reproduced the HTTP 200 rejection twice. macOS WebKit logged that the main frame completed; the response itself was the rejection. The loopback fixture captured `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)` and an HTTP replay with that exact identity also received the rejection. A normal browser returned the real Music interface with Play controls; a clean headless Chrome run also received a rejection. These checks establish response selection, not Google’s private matching rule.
 
-This is a shell for the official web service; it has no Google OAuth client. It follows the site’s main-frame first-party flow with the stock WebKit user agent, without initiating OAuth requests or modifying account pages. Google [can block sign-in from embedded browsers](https://support.google.com/accounts/answer/7675428); an authenticated packaged Mac run is a separate compatibility gate.
+This is a shell for the official web service; it has no Google OAuth client. It follows the site’s main-frame first-party flow with the Safari-equivalent WebKit user agent, without initiating OAuth requests or modifying account pages. Google [can block sign-in from embedded browsers](https://support.google.com/accounts/answer/7675428); an authenticated packaged Mac run is a separate compatibility gate.
 
 ## Media
 
 Check the actual bundle with physical media keys and macOS Now Playing, in the foreground and with the window minimized. WebKit and the site are responsible for any system media behavior observed in the baseline. A native mini-player, native metadata and playback commands are later candidates gated on repeatable measurements. No command is presented as supported merely because an API exists.
+
+**Root cause and fix:** WKWebView's default user agent ends at `(KHTML, like Gecko)`. Safari appends `Version/<n> Safari/605.1.15` to the same string. YouTube Music's server selects the rejection document when the `Safari/` token is missing: replaying the stock string returned the 2 KB rejection page, adding only `Safari/605.1.15` returned the full app, and adding only `Version/…` or an app name was still rejected. The adapter now sets the user agent Safari sends on this system (`safari_user_agent` in `src/webview.rs`). This supersedes the earlier "no user-agent override" rule; the engine is the same system WebKit and nothing is injected. The packaged live smoke now finishes on the real `YouTube Music` document. The rejection detection stays as a safety net. Sign-in and playback in the wrapper still need a manual check.

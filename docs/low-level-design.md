@@ -12,7 +12,7 @@
 
 The adapter emits owned Rust values through a main-thread queue; it does not mutate GPUI from inside an Objective-C delegate callback. The shell drains that queue, reduces the events, updates chrome, and applies any requested browser handoff after the delegate returns. The delegate answers WebKit policy callbacks synchronously and exactly once. Keep the delegate strongly owned by Rust while WebKit references it weakly.
 
-Use `async_channel` to wake the window task only when an event arrives. The load events carry the opaque identity of the `WKNavigation` that created them; the model does not own native pointers. Install the delegate before any URL is loaded. Build without IPC, initial scripts, development tools, overridden user agent or autoplay changes; the vertical slice and smoke checks assert that the user-script list is empty. Disable default popup creation at the Wry UI delegate as a second layer.
+Use `async_channel` to wake the window task only when an event arrives. The load events carry the opaque identity of the `WKNavigation` that created them; the model does not own native pointers. Install the delegate before any URL is loaded. Build without IPC, initial scripts, development tools or autoplay changes. The user agent carries Safari's product tokens (see architecture); the vertical slice and smoke checks assert that the user-script list is empty. Disable default popup creation at the Wry UI delegate as a second layer.
 
 Each explicit native request advances an event generation. The shell drops callbacks queued before that request, including process-exit and policy notifications. Late load callbacks also need a matching navigation identity. A newer native provisional start can supersede an expected request.
 
