@@ -8,7 +8,7 @@ The baseline uses zero application-injected scripts and no optional media integr
 
 ## Daily listening
 
-Launch or reopen the window, sign in through the site if supported, then find, play, queue, and change music there. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. Keep the page in focus for typing and playback controls. Window minimization and reopening should retain the active page. Keep Reload and Open in Browser reachable from the shell even if the page does not respond. Surface loading and main-frame failure without replacing the website with a second browser UI.
+Launch or reopen the window, sign in through the site if supported, then find, play, queue, and change music there. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. Back, Forward, and Reload are standard AppKit toolbar items in the compact native title bar. When the page is ready it fills the content area. Loading/failure status is contextual, and a known browser rejection shows one native-shell fallback action.
 
 ## WebKit integration
 
@@ -29,6 +29,8 @@ Anomaly’s [Rune (`0f1ef6a`)](https://github.com/anomalyco/rune/commit/0f1ef6ac
 The bundled vertical slice ran on an M5 Mac (macOS 27.2.1): the signed executable was ARM64, the attached child measured 1536 × 1096 logical points, WebKit reported commit and finish at the official Music URL, and the native script list was empty. The first attempted build on 1.98.1 failed at the GPUI macro; upgrading Rust fixed it without changing the framework. This establishes embedding and navigation, not audible playback or account authorization.
 
 **Compatibility result:** YouTube Music served its unsupported-browser page in the packaged app. That page returns HTTP 200 at the Music URL, so commit and finish alone previously passed incorrectly as a live smoke. The native adapter now recognizes the known document title, the shell points to Open in Browser, and the live smoke fails. The result blocks the original in-app listening acceptance criterion with stock WKWebView. Rune using the same Wry/WebKit backend would face the same service response.
+
+An independent stock WKWebView probe reproduced the HTTP 200 rejection twice. macOS WebKit logged that the main frame completed; the response itself was the rejection. The loopback fixture captured `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)` and an HTTP replay with that exact identity also received the rejection. A normal browser returned the real Music interface with Play controls; a clean headless Chrome run also received a rejection. These checks establish response selection, not Google’s private matching rule.
 
 This is a shell for the official web service; it has no Google OAuth client. It follows the site’s main-frame first-party flow with the stock WebKit user agent, without initiating OAuth requests or modifying account pages. Google [can block sign-in from embedded browsers](https://support.google.com/accounts/answer/7675428); an authenticated packaged Mac run is a separate compatibility gate.
 

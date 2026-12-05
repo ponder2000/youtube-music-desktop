@@ -2,7 +2,7 @@
 
 A native Apple Silicon Mac window for the official YouTube Music site. The app uses the system WKWebView with a persistent profile for the site and requires macOS 14 or later.
 
-**Current compatibility blocker:** YouTube Music serves an unsupported-browser page to stock WKWebView, even when the navigation returns HTTP 200. In-app listening is blocked. Use **Open in Browser**, or [install YouTube Music from Chrome](https://support.google.com/youtubemusic/answer/9231765?co=GENIE.Platform%3DDesktop#zippy=%2Cyoutube-music-installable-web-app) for a separate Dock app.
+**Current compatibility blocker:** YouTube Music serves an unsupported-browser page to stock WKWebView, even when the navigation returns HTTP 200. In-app listening is blocked. Use **Open in Browser**, or use a separate Dock app via [Safari’s Add to Dock](https://support.apple.com/en-us/104996) or [Chrome’s YouTube Music install option](https://support.google.com/youtubemusic/answer/9231765?co=GENIE.Platform%3DDesktop#zippy=%2Cyoutube-music-installable-web-app).
 
 ## Build and run
 
@@ -17,7 +17,7 @@ open 'target/bundle/Music Window.app'
 
 Packaging builds the locked dependencies for `aarch64-apple-darwin` with a macOS 14.0 deployment target, assembles a fresh bundle, signs it ad hoc for local use, and verifies its plist, architecture, minimum OS, and signature. The pinned Rust toolchain, lockfile, and deployment target make the build repeatable; the installed Apple SDK also affects the output. Ad hoc signing does not provide notarized distribution.
 
-Music Window opens at YouTube Music Home and preserves site data across app restarts. Closing the window keeps the web view alive; reopen it from the Dock. Quit ends the app session. **Open in Browser** opens a separate browser session. Google may decline sign-in through an embedded browser; use the browser for authenticated listening if that happens.
+Music Window opens at the YouTube Music Home URL and preserves site data across app restarts. Back, Forward and Reload live in the native macOS title bar; **Open in Browser** is in the View menu and on the compatibility screen. Closing keeps the WebView alive for Dock reopen; Quit ends the app session.
 
 ## Checks
 
@@ -36,7 +36,7 @@ open -n -W --stdout "$log" 'target/bundle/Music Window.app' --args --smoke
 grep -Fx 'webview smoke passed' "$log"
 ```
 
-Smoke uses an isolated, nonpersistent store. The success marker requires an attached, visible child and a completed navigation on the Music origin without the known rejection title. The test fails on the unsupported-browser response above. It requires network access and does not exercise sign-in or playback.
+Smoke uses an isolated, nonpersistent store. Logs include the native toolbar, WebKit’s main-frame HTTP status and the compatibility result. The test fails on the unsupported-browser response above even though WebKit reports HTTP 200 and a commit. It requires network access and does not exercise sign-in or playback.
 
 The fixture uses Python 3 and the same native adapter in a separately packaged app with its own bundle identifier. It needs a GUI login and does not contact YouTube:
 

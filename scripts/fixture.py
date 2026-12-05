@@ -69,13 +69,18 @@ class Handler(BaseHTTPRequestHandler):
             # A rendered HTTP error page is not a main-frame transport failure.
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
-        elif self.path == "/unsupported":
+        elif self.path in ("/unsupported", "/unsupported-period"):
+            title = (
+                "Your browser is deprecated. Please upgrade."
+                if self.path.endswith("-period")
+                else "Your browser is deprecated, please upgrade."
+            )
             self.document(
-                """
+                f"""
                 <!doctype html>
                 <html lang="en">
-                  <head><title>Your browser is deprecated, please upgrade.</title></head>
-                  <body><p>Your browser is deprecated, please upgrade.</p></body>
+                  <head><title>{title}</title></head>
+                  <body><p>{title}</p></body>
                 </html>
                 """
             )
@@ -291,19 +296,20 @@ def main():
         raise RuntimeError("Fixture bundle missing. Run scripts/package.sh --fixture first.")
     with server() as http, server() as other:
         exercise(http, other)
-        before = http.trace.mark()
-        with launch(http.origin + "/unsupported", uuid4()) as app:
-            app.expect("attached")
-            request(http, "/unsupported", before)
-            unsupported = app.expect("unsupported browser", app.expect("commit"))
-            app.expect("fallback visible", unsupported, source="native")
-            app.quit()
-            app.trace.expect(0, lambda line: line == "process output closed", "end of app output")
-            if any(
-                line == "webview finish" or line.startswith(("webview finish ", "webview finish:"))
-                for line in app.trace.since(0)
-            ):
-                raise RuntimeError("The unsupported browser document was reported as usable")
+        for path in ("/unsupported", "/unsupported-period"):
+            before = http.trace.mark()
+            with launch(http.origin + path, uuid4()) as app:
+                app.expect("attached")
+                request(http, path, before)
+                unsupported = app.expect("unsupported browser", app.expect("commit"))
+                app.expect("fallback visible", unsupported, source="native")
+                app.quit()
+                app.trace.expect(0, lambda line: line == "process output closed", "end of app output")
+                if any(
+                    line == "webview finish" or line.startswith(("webview finish ", "webview finish:"))
+                    for line in app.trace.since(0)
+                ):
+                    raise RuntimeError("The unsupported browser document was reported as usable")
     print("Fixture passed: native toolbar navigation and history, blocked popup/redirect, reopen, minimize/restore, retry, persistent and isolated stores, unsupported-browser fallback.")
 
 

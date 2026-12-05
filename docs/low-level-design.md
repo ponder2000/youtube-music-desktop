@@ -4,7 +4,8 @@
 
 | File | Responsibility |
 | --- | --- |
-| `src/main.rs` | App startup, GPUI window and native command routing, toolbar/status, close and reopen. |
+| `src/main.rs`, `src/shell.rs` | App startup, GPUI window and command routing, status/fallback, close and reopen. |
+| `src/toolbar.rs` | Real AppKit title-bar toolbar, with native history validation and a command channel to GPUI. |
 | `src/webview.rs` | Child view construction, retained WebKit delegate, main-frame callbacks and history/reload. |
 | `src/model.rs` | URL decisions, navigation identity and pure recovery transitions; inline unit tests. |
 | `scripts/`, `packaging/` | Build the actual bundle and exercise the native adapter with a loopback fixture. |
@@ -30,7 +31,7 @@ Use a fixed named `WKWebsiteDataStore` UUID and stable bundle ID, with macOS 14 
 * Document start marks a navigation active and shows `Loading` in the status bar. Commit updates the last trusted Music URL and marks that navigation committed; finish marks it `Ready`. The page can render while the shell is still waiting for finish.
 * Retire the active navigation before issuing an explicit load or retry, then bind the returned `WKNavigation` before draining asynchronous events. Ignore a previous failure or finish both before and after the new provisional start. An ordinary site navigation establishes its identity at provisional start. For Back and Forward, a nil/no-op or same-document move must not create a permanent loading state.
 * A matching main-frame transport failure marks it `Failed`; ignore cancellation and stale events for older navigations. Classify offline only on the documented offline error. An HTTP document that successfully renders remains the site’s responsibility.
-* The native navigation delegate recognizes YouTube Music’s current unsupported-browser document title on the Music origin. It reports `UnsupportedBrowser` rather than finishing the load successfully; the shell keeps Open in Browser available. This is a limited detection of the known HTTP 200 error page, without inspecting or injecting into the DOM.
+* After WebKit finishes, the shell reads the native document title after a short grace period because WebKit can publish it after the callback. Either observed rejection title on the Music origin maps to `UnsupportedBrowser`. The shell hides the rejected page and presents Open in Browser. Detection is limited to the known HTTP 200 error page, without inspecting or injecting into the DOM.
 * Content-process termination invalidates the active navigation and marks `Terminated`. Recovery is explicit; Retry loads the safe current or last useful site URL, otherwise Home. There is no automatic reload loop.
 * A soft slow-load message leaves Retry and Open in Browser available. A watchdog (if used) is keyed to the current navigation and cannot turn a successfully loaded page into an error.
 * Back and Forward call native `WKWebView` history directly (the Kit convenience methods evaluate scripts). Read the current WebKit URL at browser fallback time so client-side navigation is reflected. Accept only a trusted Music URL, otherwise use Home. Browser errors are surfaced without disturbing the current page.

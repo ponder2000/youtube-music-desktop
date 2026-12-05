@@ -146,13 +146,22 @@ impl Browser {
         self.native.setHidden(hidden);
     }
 
+    pub fn is_hidden(&self) -> bool {
+        self.native.isHidden()
+    }
+
     pub fn unsupported_page(&self, policy: &Policy) -> Option<Url> {
         let url = self.current_url().filter(|url| policy.is_site(url))?;
         // shortcut: recognize the current rejection document by its title; revisit if YouTube changes it.
         unsafe { self.native.title() }.filter(|title| {
             title.isEqualToString(ns_string!("Your browser is deprecated, please upgrade."))
+                || title.isEqualToString(ns_string!("Your browser is deprecated. Please upgrade."))
         })?;
         Some(url)
+    }
+
+    pub fn history_source(&self) -> Weak<WKWebView> {
+        Weak::new(&self.native)
     }
 
     pub fn focus(&self) {
@@ -345,7 +354,10 @@ define_class!(
                         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
                 });
             let main = unsafe { navigation_response.isForMainFrame() };
-            if main && let Some(status) = http.and_then(|response| u16::try_from(response.statusCode()).ok()) {
+            if main
+                && let Some(status) =
+                    http.and_then(|response| u16::try_from(response.statusCode()).ok())
+            {
                 self.send(Event::ResponseStatus(status));
             }
             let allowed_origin = !main

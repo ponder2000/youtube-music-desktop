@@ -261,7 +261,10 @@ impl Model {
                 self.has_document = false;
                 self.phase = Phase::Terminated;
             }
-            Event::ResponseStatus(_) | Event::Blocked | Event::PopupBlocked { .. } | Event::External(_) => {}
+            Event::ResponseStatus(_)
+            | Event::Blocked
+            | Event::PopupBlocked { .. }
+            | Event::External(_) => {}
             _ => return false,
         }
         true

@@ -125,6 +125,7 @@ struct Shell {
     external: Option<Url>,
     attached: bool,
     committed: bool,
+    fallback_reported: bool,
 }
 
 impl Shell {
@@ -139,6 +140,7 @@ impl Shell {
             external: None,
             attached: false,
             committed: false,
+            fallback_reported: false,
         };
         if let Some(native) = native_window(window) {
             let (sender, receiver) = async_channel::unbounded();
@@ -186,6 +188,9 @@ impl Shell {
             cx.notify();
             return;
         };
+        if let Some(toolbar) = &self.toolbar_delegate {
+            toolbar.set_history_source(browser.history_source());
+        }
         self.browser = Some(browser);
         self.events = Some(cx.spawn_in(window, async move |shell, cx| {
             while let Ok(event) = receiver.recv().await {
@@ -220,8 +225,8 @@ impl Shell {
         self.attached = true;
         if browser
             .native_window()
-            .and_then(|window| window.toolbar())
-            .is_some_and(|toolbar| toolbar.isVisible() && toolbar.items().count() == 3)
+            .as_deref()
+            .is_some_and(crate::toolbar::is_visible)
         {
             self.report("native toolbar attached");
         }
@@ -328,7 +333,6 @@ impl Shell {
                 self.report("webview unsupported browser");
                 if self.launch.mode == Mode::Smoke {
                     eprintln!("YouTube Music rejected the system WebView.");
-                    std::process::exit(1);
                 }
             }
             Event::Failed(..) | Event::Terminated => {
@@ -349,6 +353,7 @@ impl Shell {
         self.status = None;
         self.external = None;
         self.committed = false;
+        self.fallback_reported = false;
         self.model.retire();
         browser.set_hidden(false);
         let id = if can_reload {
@@ -391,8 +396,8 @@ impl Shell {
             self.external = None;
             self.status = None;
             cx.notify();
+            browser.focus();
         }
-        browser.focus();
     }
 
     fn open_in_browser(&mut self, cx: &mut Context<Self>) {
@@ -443,6 +448,19 @@ impl Render for Shell {
             .bg(rgb(bg))
             .text_color(rgb(fg));
         if phase == Phase::Failed(Failure::UnsupportedBrowser) {
+            if self.launch.mode != Mode::Normal && !self.fallback_reported {
+                self.fallback_reported = true;
+                cx.on_next_frame(window, |shell, _, _| {
+                    if shell.model.phase() == Phase::Failed(Failure::UnsupportedBrowser)
+                        && shell.browser.as_ref().is_some_and(Browser::is_hidden)
+                    {
+                        shell.report("native fallback visible");
+                        if shell.launch.mode == Mode::Smoke {
+                            std::process::exit(1);
+                        }
+                    }
+                });
+            }
             return root.items_center().justify_center().px_8().child(
                 div()
                     .max_w(px(390.0))
@@ -459,10 +477,18 @@ impl Render for Shell {
                         .id("browser-fallback")
                         .role(Role::Button)
                         .aria_label("Open YouTube Music in Browser")
+                        .focusable()
+                        .tab_index(0)
                         .text_color(accent)
                         .cursor_pointer()
                         .hover(|style| style.underline())
                         .child("Open in Browser ↗")
+                        .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                shell.open_in_browser(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .on_click(cx.listener(|shell, _, _, cx| shell.open_in_browser(cx)))),
             );
         }
@@ -622,6 +648,14 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
             Some((native_window(window)?, browser.entity().entity_id()))
         };
         while let Ok(line) = receiver.recv().await {
+            if let Some(label) = line.trim().strip_prefix("toolbar ") {
+                if let Ok(Some(native)) = window.update(cx, |_, window, _| native_window(window))
+                    && crate::toolbar::perform_item(&native, label) == Some(true)
+                {
+                    println!("native toolbar action {label}");
+                }
+                continue;
+            }
             match line.trim() {
                 "reload" => {
                     cx.update(|cx| cx.dispatch_action(&Reload));
