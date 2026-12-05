@@ -2,7 +2,7 @@
 
 A native Apple Silicon Mac window for the official YouTube Music site. The app uses the system WKWebView with a persistent profile for the site and requires macOS 14 or later.
 
-**Compatibility:** YouTube Music rejects WKWebView's default user agent because it lacks Safari's `Safari/` product token. Music Window sends the same user agent as Safari on this Mac, so the site serves the full app. If Google changes this, the app shows a compatibility screen with **Open in Browser**.
+**Compatibility:** Music Window lets system WebKit generate the base user agent and appends Safari’s product tokens, including the version read from the installed Safari bundle at launch. That suffix gets past YouTube Music’s initial browser check. If the site returns the known rejection page, Music Window offers **Open in Browser**.
 
 ## Build and run
 
@@ -17,7 +17,16 @@ open 'target/bundle/Music Window.app'
 
 Packaging builds the locked dependencies for `aarch64-apple-darwin` with a macOS 14.0 deployment target, assembles a fresh bundle, signs it ad hoc for local use, and verifies its plist, architecture, minimum OS, and signature. The pinned Rust toolchain, lockfile, and deployment target make the build repeatable; the installed Apple SDK also affects the output. Ad hoc signing does not provide notarized distribution.
 
-Music Window opens at the YouTube Music Home URL and preserves site data across app restarts. Back, Forward and Reload live in the native macOS title bar; **Open in Browser** is in the View menu and on the compatibility screen. Closing keeps the WebView alive for Dock reopen; Quit ends the app session.
+Music Window opens at the YouTube Music Home URL and preserves site data across app restarts. The rounded page frame sits under a native AppKit toolbar with Back, Forward, Reload and Website Data. Builds made with the macOS 26 or newer SDK use the system’s Liquid Glass toolbar and sheet styling on macOS 26 or later. **Open in Browser** is in the View menu and on the compatibility screen. Closing keeps the WebView alive for Dock reopen; Quit ends the app session.
+
+## Sign-in and website data
+
+If Google accepts the sign-in and issues a persistent session, WebKit stores the site’s cookies and other data in the app’s named profile under your macOS user Library and reuses that profile on launch. Music Window does not collect your Google password or save its own copy of tokens. This is browser session storage, not a separate Keychain entry; your macOS account and disk protection apply. Google can independently reject embedded sign-in or expire a session.
+
+Open **Website Data** in the toolbar or View menu:
+
+- **Clear Cache** removes WebKit caches, including the site’s Cache Storage. It preserves cookies and non-cache site storage.
+- **Delete All Data** asks for confirmation, then removes the app’s WebKit profile, including sign-ins, cached content and local site data. It starts a fresh view with empty navigation history. It does not change your online account, library, or other browsers.
 
 ## Checks
 
@@ -45,7 +54,7 @@ scripts/package.sh --fixture
 python3 scripts/fixture.py
 ```
 
-It checks real loopback WebKit navigation, same-document Back, blocked popups and cross-origin redirects, close/reopen, minimize/restore, and transport failure and retry. The fixture allows a scripted popup request to reach the native denial handler without a physical click. The server checks the first request after relaunch: the same disposable profile UUID must send the saved cookie, and a different UUID must send no fixture cookie.
+It checks real loopback WebKit navigation, window lifecycle, the installed Safari version on the wire, cookies across relaunch, and profile isolation. It exercises the toolbar’s native data sheets, including cancellation and confirmed deletion, and checks cache, cookie, and local storage behavior. It also starts local audio through a native test click and checks that a Space key event pauses it. That exercises the embedded view and keyboard path; the live site’s playback and system media integration are separate checks.
 
 ## Manual verification pending
 

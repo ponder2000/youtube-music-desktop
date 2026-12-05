@@ -5,13 +5,18 @@ from collections import deque
 from contextlib import contextmanager
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from math import pi, sin
 from pathlib import Path
+import plistlib
 import socket
+import struct
 import subprocess
 import sys
 from threading import Condition, Thread
 from time import monotonic
 from uuid import uuid4
+import wave
 
 
 TIMEOUT = 15
@@ -98,6 +103,55 @@ class Handler(BaseHTTPRequestHandler):
                 </script>
                 """
             )
+        elif self.path == "/data":
+            self.server.data_user_agent = self.headers.get("User-Agent", "")
+            html = """
+                <title>Website data fixture</title>
+                <script>
+                  (async () => {
+                    if (SEED) {
+                      localStorage.setItem('login-state', 'present');
+                      const cache = await caches.open('fixture-cache');
+                      await cache.put('/cache-entry', new Response('cached'));
+                    }
+                    const local = localStorage.getItem('login-state') ? 'present' : 'empty';
+                    const cached = await caches.match('/cache-entry') ? 'present' : 'empty';
+                    await fetch(`/data-${local}-${cached}`);
+                  })().catch(() => fetch('/data-error'));
+                </script>
+            """.replace("SEED", "true" if mode == "seed" else "false")
+            self.document(html, self.server.seed if mode == "seed" else None)
+        elif self.path == "/media":
+            self.document(
+                """
+                <title>Media fixture</title>
+                <button style="position: fixed; inset: 0">Play fixture audio</button>
+                <audio src="/tone.wav" loop></audio>
+                <script>
+                  const audio = document.querySelector('audio');
+                  document.querySelector('button').onclick = () => audio.play();
+                  document.addEventListener('keydown', event => {
+                    if (event.code !== 'Space') return;
+                    event.preventDefault();
+                    if (audio.paused) audio.play(); else audio.pause();
+                  });
+                  audio.onplaying = () => fetch('/media-playing');
+                  audio.onpause = () => fetch('/media-paused');
+                </script>
+                """
+            )
+        elif self.path == "/tone.wav":
+            data = BytesIO()
+            with wave.open(data, "wb") as audio:
+                audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+                samples = [int(100 * sin(2 * pi * 440 * i / 8000)) for i in range(800)]
+                audio.writeframes(struct.pack("<800h", *samples))
+            body = data.getvalue()
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/wav")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             cookie = self.server.seed if self.path == "/start" and mode == "seed" else None
             self.document("<title>Music Window fixture</title>", cookie)
@@ -116,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         if cookie is not None:
-            self.send_header("Set-Cookie", f"fixture={cookie}; Max-Age=3600; Path=/; SameSite=Lax")
+            self.send_header("Set-Cookie", f"fixture={cookie}; Max-Age=3600; Path=/; SameSite=Lax; HttpOnly")
         self.end_headers()
         self.wfile.write(body)
 
@@ -291,6 +345,66 @@ def exercise(http, other):
         raise RuntimeError("Blocked redirect reached its destination server")
 
 
+def check_data_controls(http):
+    profile = uuid4()
+    http.mode = "seed"
+    with launch(http.origin + "/data", profile) as app:
+        app.loaded()
+        request(http, "/data-present-present")
+        agent = http.data_user_agent
+        if "AppleWebKit/" not in agent or not agent.endswith("Safari/605.1.15"):
+            raise RuntimeError(f"Unexpected WebKit user agent: {agent}")
+        safari = Path("/Applications/Safari.app/Contents/Info.plist")
+        if safari.exists():
+            with safari.open("rb") as plist:
+                version = plistlib.load(plist)["CFBundleShortVersionString"]
+            if f" Version/{version} " not in agent:
+                raise RuntimeError(f"User agent did not use installed Safari {version}: {agent}")
+        app.quit()
+    check_relaunch(http, profile, http.seed)
+
+    http.mode = "probe"
+    before = http.trace.mark()
+    with launch(http.origin + "/data", profile) as app:
+        app.loaded()
+        request(http, "/data-present-present", before)
+        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
+        app.expect("cache cleared", app.send("sheet clear"))
+        before = http.trace.mark()
+        app.loaded(app.send("reload"))
+        request(http, "/data-present-empty", before)
+        _, (_, cookie) = request(http, "/data", before)
+        if SimpleCookie(cookie)["fixture"].value != http.seed:
+            raise RuntimeError("Clearing the cache did not preserve the sign-in cookie")
+
+        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
+        app.expect("data sheet confirm", app.send("sheet delete"), source="native")
+        app.expect("data sheet dismissed", app.send("sheet done"), source="native")
+
+        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
+        app.expect("data sheet confirm", app.send("sheet delete"), source="native")
+        before = http.trace.mark()
+        app.loaded(app.expect("website data deleted", app.send("sheet clear")))
+        request(http, "/data-empty-empty", before)
+        _, (_, cookie) = request(http, "/data", before)
+        if "fixture" in SimpleCookie(cookie):
+            raise RuntimeError("Deleting website data retained the sign-in cookie")
+        app.quit()
+    check_relaunch(http, profile, None)
+
+
+def check_media(http):
+    with launch(http.origin + "/media", uuid4()) as app:
+        app.loaded()
+        app.send("media click")
+        request(http, "/media-playing")
+        app.expect("media playing", app.send("media state"))
+        app.send("media space")
+        request(http, "/media-paused")
+        app.expect("media paused", app.send("media state"))
+        app.quit()
+
+
 def main():
     if not EXECUTABLE.is_file():
         raise RuntimeError("Fixture bundle missing. Run scripts/package.sh --fixture first.")
@@ -310,7 +424,11 @@ def main():
                     for line in app.trace.since(0)
                 ):
                     raise RuntimeError("The unsupported browser document was reported as usable")
-    print("Fixture passed: native toolbar navigation and history, blocked popup/redirect, reopen, minimize/restore, retry, persistent and isolated stores, unsupported-browser fallback.")
+    with server() as http:
+        check_data_controls(http)
+    with server() as http:
+        check_media(http)
+    print("Fixture passed: native toolbar navigation, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut.")
 
 
 if __name__ == "__main__":

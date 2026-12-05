@@ -4,7 +4,7 @@ use std::{
 };
 
 use async_channel::Sender;
-use block2::DynBlock;
+use block2::{DynBlock, RcBlock};
 use gpui_kit::{App, AppContext, Entity, Window};
 use gpui_webview::WebView;
 use objc2::{
@@ -15,16 +15,20 @@ use objc2::{
 };
 use objc2_app_kit::NSWindow;
 use objc2_foundation::{
-    MainThreadMarker, NSError, NSHTTPURLResponse, NSObjectProtocol, NSProcessInfo, NSString, NSURL,
-    NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain, NSURLErrorFailingURLErrorKey,
-    NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE, NSURLRequest, ns_string,
+    MainThreadMarker, NSBundle, NSDate, NSError, NSHTTPURLResponse, NSObjectProtocol, NSSet,
+    NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain,
+    NSURLErrorFailingURLErrorKey, NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE,
+    NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
     WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
     WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType, WKWebView,
+    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache,
+    WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache,
+    WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 use url::Url;
-use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtDarwin, WebViewExtMacOS};
+use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtMacOS};
 
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
@@ -35,20 +39,40 @@ pub struct Browser {
     delegate: Retained<NavigationDelegate>,
 }
 
-/// WKWebView's default user agent stops at `(KHTML, like Gecko)`. YouTube Music serves its
-/// unsupported-browser page unless the `Safari/` product token that Safari itself appends is
-/// present, so declare the same tokens Safari sends for this system's WebKit.
-fn safari_user_agent() -> String {
-    let os = NSProcessInfo::processInfo().operatingSystemVersion();
-    // Safari shares the macOS version number from 26 onward; 18.6 is the last earlier line.
-    let version = if os.majorVersion >= 26 {
-        format!("{}.{}", os.majorVersion, os.minorVersion)
-    } else {
-        "18.6".into()
-    };
-    format!(
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/{version} Safari/605.1.15"
-    )
+fn safari_product_tokens() -> Retained<NSString> {
+    let version = NSBundle::bundleWithPath(ns_string!("/Applications/Safari.app"))
+        .and_then(|bundle| {
+            bundle.objectForInfoDictionaryKey(ns_string!("CFBundleShortVersionString"))
+        })
+        .and_then(|version| version.downcast::<NSString>().ok())
+        .map(|version| version.to_string())
+        .filter(|version| {
+            version
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        });
+    // Safari's frozen compatibility token is not its installed version or build number.
+    let tokens = version.map_or_else(
+        || "Safari/605.1.15".into(),
+        |version| format!("Version/{version} Safari/605.1.15"),
+    );
+    NSString::from_str(&tokens)
+}
+
+pub async fn delete_profile(profile: [u8; 16]) -> bool {
+    let mtm = MainThreadMarker::new().expect("website data is managed on the main thread");
+    let (send, receive) = async_channel::bounded(1);
+    let done = RcBlock::new(move |error: *mut NSError| {
+        let _ = send.try_send(error.is_null());
+    });
+    unsafe {
+        WKWebsiteDataStore::removeDataStoreForIdentifier_completionHandler(
+            &NSUUID::from_bytes(profile),
+            &done,
+            mtm,
+        );
+    }
+    receive.recv().await.unwrap_or(false)
 }
 
 impl Browser {
@@ -60,25 +84,38 @@ impl Browser {
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
+        let config = unsafe {
+            let config = WKWebViewConfiguration::new(mtm);
+            let store = match profile {
+                Some(identifier) => {
+                    WKWebsiteDataStore::dataStoreForIdentifier(&NSUUID::from_bytes(identifier), mtm)
+                }
+                None => WKWebsiteDataStore::nonPersistentDataStore(mtm),
+            };
+            config.setWebsiteDataStore(&store);
+            config.setApplicationNameForUserAgent(Some(&safari_product_tokens()));
+            config
+        };
         #[cfg(feature = "fixture")]
         let fixture = policy.home().scheme() == "http";
         let delegate = NavigationDelegate::new(mtm, policy, sender);
         let popup_delegate = delegate.clone();
         let builder = WebViewBuilder::new()
             .with_autoplay(false)
-            .with_user_agent(safari_user_agent())
+            .with_webview_configuration(config)
             .with_focused(false)
             .with_new_window_req_handler(move |_, _| {
                 popup_delegate.send(Event::PopupBlocked { user_link: false });
                 NewWindowResponse::Deny
             });
-        let builder = match profile {
-            Some(identifier) => builder.with_data_store_identifier(identifier),
-            None => builder.with_incognito(true),
-        };
         let view =
             WebView::build(builder, window, cx).map_err(|_| "Could not attach the WebKit view")?;
         let native = view.raw().webview().into_super();
+        native.setWantsLayer(true);
+        if let Some(layer) = native.layer() {
+            layer.setCornerRadius(12.);
+            layer.setMasksToBounds(true);
+        }
         unsafe {
             let store = native.configuration().websiteDataStore();
             let valid_store = match profile {
@@ -113,6 +150,53 @@ impl Browser {
             native,
             delegate,
         })
+    }
+
+    pub fn clear_cache(&self) -> async_channel::Receiver<()> {
+        let (send, receive) = async_channel::bounded(1);
+        let done = RcBlock::new(move || {
+            let _ = send.try_send(());
+        });
+        unsafe {
+            let types = NSSet::from_slice(&[
+                WKWebsiteDataTypeDiskCache,
+                WKWebsiteDataTypeMemoryCache,
+                WKWebsiteDataTypeFetchCache,
+                WKWebsiteDataTypeOfflineWebApplicationCache,
+            ]);
+            self.native
+                .configuration()
+                .websiteDataStore()
+                .removeDataOfTypes_modifiedSince_completionHandler(
+                    &types,
+                    &NSDate::distantPast(),
+                    &done,
+                );
+        }
+        receive
+    }
+
+    #[cfg(feature = "fixture")]
+    pub fn fixture_media_state(&self) {
+        use objc2_web_kit::WKMediaPlaybackState;
+
+        let done = RcBlock::new(|state| {
+            let status = match state {
+                WKMediaPlaybackState::Playing => "playing",
+                WKMediaPlaybackState::Paused => "paused",
+                _ => "inactive",
+            };
+            println!("webview media {status}");
+        });
+        unsafe {
+            self.native
+                .requestMediaPlaybackStateWithCompletionHandler(&done)
+        };
+    }
+
+    pub fn has_music_home_title(&self) -> bool {
+        unsafe { self.native.title() }
+            .is_some_and(|title| title.isEqualToString(ns_string!("YouTube Music")))
     }
 
     pub fn entity(&self) -> Entity<WebView> {

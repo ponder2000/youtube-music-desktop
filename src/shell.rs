@@ -2,14 +2,17 @@ extern crate gpui_kit as gpui;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
+use block2::RcBlock;
 use gpui::{
     App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, Menu, MenuItem,
     OsAction, ParentElement, Render, Role, StatefulInteractiveElement, Styled, Task, Window,
     WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
 };
-use objc2::rc::Retained;
-use objc2_app_kit::{NSView, NSWindow, NSWorkspace};
-use objc2_foundation::{NSString, NSURL};
+use objc2::{MainThreadOnly, rc::Retained};
+use objc2_app_kit::{
+    NSAlert, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn, NSView, NSWindow, NSWorkspace,
+};
+use objc2_foundation::{NSString, NSURL, ns_string};
 use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -31,6 +34,7 @@ actions!(
         Reload,
         OpenInBrowser,
         FocusPage,
+        WebsiteData,
         ShowWindow,
         CloseWindow,
         Minimize,
@@ -126,6 +130,8 @@ struct Shell {
     attached: bool,
     committed: bool,
     fallback_reported: bool,
+    data_sheet_open: bool,
+    removing_data: bool,
 }
 
 impl Shell {
@@ -141,6 +147,8 @@ impl Shell {
             attached: false,
             committed: false,
             fallback_reported: false,
+            data_sheet_open: false,
+            removing_data: false,
         };
         if let Some(native) = native_window(window) {
             let (sender, receiver) = async_channel::unbounded();
@@ -152,6 +160,7 @@ impl Shell {
                             Command::Back => shell.history(false, cx),
                             Command::Forward => shell.history(true, cx),
                             Command::Reload => shell.retry(window, cx),
+                            Command::WebsiteData => shell.website_data(window, cx),
                         })
                     });
                     if !matches!(result, Ok(Ok(()))) {
@@ -318,8 +327,13 @@ impl Shell {
             Event::Finished(_) => {
                 if self.launch.mode != Mode::Smoke {
                     self.report("webview finish");
-                } else if self.committed && self.browser.as_ref().is_some_and(Browser::attached) {
-                    self.report("webview finish");
+                } else if self.committed
+                    && self
+                        .browser
+                        .as_ref()
+                        .is_some_and(|browser| browser.attached() && browser.has_music_home_title())
+                {
+                    self.report("webview finish: YouTube Music");
                     self.report("webview smoke passed");
                     cx.quit();
                 }
@@ -375,11 +389,115 @@ impl Shell {
     }
 
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.removing_data {
+            return;
+        }
         if self.attached {
             self.navigate(false, cx);
         } else if self.browser.is_none() {
             self.build(window, cx);
         }
+    }
+
+    fn website_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data_sheet_open || self.removing_data || self.launch.profile.is_none() {
+            return;
+        }
+        let Some(native) = native_window(window) else {
+            return;
+        };
+        let report = self.launch.mode != Mode::Normal;
+        self.data_sheet_open = true;
+        cx.spawn_in(window, async move |shell, cx| {
+            let choice = data_alert(&native, false, report).await;
+            let delete = choice == NSAlertThirdButtonReturn
+                && data_alert(&native, true, report).await == NSAlertSecondButtonReturn;
+            let _ = cx.update(|window, cx| {
+                shell.update(cx, |shell, cx| {
+                    shell.data_sheet_open = false;
+                    if delete {
+                        shell.delete_all_data(window, cx);
+                    } else if choice == NSAlertSecondButtonReturn {
+                        shell.clear_cache(window, cx);
+                    } else {
+                        shell.report("native data sheet dismissed");
+                    }
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(browser) = self.browser.as_ref().filter(|_| !self.removing_data) else {
+            return;
+        };
+        let complete = browser.clear_cache();
+        self.removing_data = true;
+        self.status = Some("Clearing cache…");
+        cx.notify();
+        cx.spawn_in(window, async move |shell, cx| {
+            let cleared = complete.recv().await.is_ok();
+            let _ = shell.update(cx, |shell, cx| {
+                shell.removing_data = false;
+                shell.status = Some(if cleared {
+                    "Cache cleared."
+                } else {
+                    "Couldn’t clear the cache."
+                });
+                if cleared {
+                    shell.report("webview cache cleared");
+                }
+                cx.notify();
+            });
+            if cleared {
+                cx.background_executor().timer(Duration::from_secs(3)).await;
+                let _ = shell.update(cx, |shell, cx| {
+                    if shell.status == Some("Cache cleared.") {
+                        shell.status = None;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn delete_all_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.launch.profile.filter(|_| !self.removing_data) else {
+            return;
+        };
+        self.removing_data = true;
+        self.status = Some("Deleting website data…");
+        self.events = None;
+        self.browser = None;
+        self.attached = false;
+        self.model = Model::new();
+        self.external = None;
+        cx.notify();
+        // Render without the old WebView before asking WebKit to release its persistent store.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.spawn_in(window, async move |shell, cx| {
+                    let deleted = crate::webview::delete_profile(profile).await;
+                    let _ = cx.update(|window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.removing_data = false;
+                            if deleted {
+                                shell.report("webview website data deleted");
+                                shell.build(window, cx);
+                            } else {
+                                shell.status = Some(
+                                    "Couldn’t delete website data. Use Website Data to retry.",
+                                );
+                                cx.notify();
+                            }
+                        })
+                    });
+                })
+                .detach();
+            });
+        });
     }
 
     fn history(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -516,9 +634,41 @@ impl Render for Shell {
             div()
                 .flex_1()
                 .min_h(px(0.0))
+                .px_2()
+                .pb_2()
                 .children(self.browser.as_ref().map(Browser::entity)),
         )
     }
+}
+
+async fn data_alert(window: &NSWindow, confirm: bool, report: bool) -> isize {
+    let alert = NSAlert::new(window.mtm());
+    if confirm {
+        alert.setMessageText(ns_string!("Delete all website data?"));
+        alert.setInformativeText(ns_string!("This signs you out of Music Window and removes its local website data and history. Your Google account and online library are unaffected."));
+        alert.addButtonWithTitle(ns_string!("Cancel"));
+        alert
+            .addButtonWithTitle(ns_string!("Delete All Data"))
+            .setHasDestructiveAction(true);
+    } else {
+        alert.setMessageText(ns_string!("Website Data"));
+        alert.setInformativeText(ns_string!("Clear Cache removes temporary website files and keeps cookies and local storage. Delete All Data resets the local browser profile."));
+        alert.addButtonWithTitle(ns_string!("Done"));
+        alert.addButtonWithTitle(ns_string!("Clear Cache"));
+        alert.addButtonWithTitle(ns_string!("Delete All Data…"));
+    }
+    let (send, receive) = async_channel::bounded(1);
+    let done = RcBlock::new(move |response| {
+        let _ = send.try_send(response);
+    });
+    alert.beginSheetModalForWindow_completionHandler(window, Some(&done));
+    if report {
+        println!(
+            "native data sheet {}",
+            if confirm { "confirm" } else { "open" }
+        );
+    }
+    receive.recv().await.unwrap_or_default()
 }
 
 fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
@@ -562,6 +712,7 @@ fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
     on_window_action::<Back>(cx, window, |shell, _, cx| shell.history(false, cx));
     on_window_action::<Forward>(cx, window, |shell, _, cx| shell.history(true, cx));
     on_window_action::<Reload>(cx, window, Shell::retry);
+    on_window_action::<WebsiteData>(cx, window, Shell::website_data);
     on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
     on_window_action::<FocusPage>(cx, window, |shell, _, _| {
         if let Some(browser) = &shell.browser {
@@ -618,6 +769,7 @@ fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
             MenuItem::action("Reload or Retry", Reload),
             MenuItem::action("Open in Browser", OpenInBrowser),
             MenuItem::action("Focus Page", FocusPage),
+            MenuItem::action("Website Data…", WebsiteData),
         ]),
         Menu::new("Window").items([
             MenuItem::action("Show Music Window", ShowWindow),
@@ -662,6 +814,35 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
                 }
                 "back" => {
                     cx.update(|cx| cx.dispatch_action(&Back));
+                }
+                "sheet done" | "sheet clear" | "sheet delete" => {
+                    if let Ok(Some(native)) =
+                        window.update(cx, |_, window, _| native_window(window))
+                        && let Some(sheet) = native.attachedSheet()
+                    {
+                        let response = match line.trim() {
+                            "sheet clear" => NSAlertSecondButtonReturn,
+                            "sheet delete" => NSAlertThirdButtonReturn,
+                            _ => objc2_app_kit::NSAlertFirstButtonReturn,
+                        };
+                        native.endSheet_returnCode(&sheet, response);
+                    }
+                }
+                "media click" | "media space" => {
+                    if let Ok(Some(native)) = window.update(cx, |shell, _, _| {
+                        let browser = shell.browser.as_ref()?;
+                        browser.focus();
+                        browser.native_window()
+                    }) {
+                        fixture_media_event(&native, line.trim() == "media space");
+                    }
+                }
+                "media state" => {
+                    let _ = window.update(cx, |shell, _, _| {
+                        if let Some(browser) = &shell.browser {
+                            browser.fixture_media_state();
+                        }
+                    });
                 }
                 "close" => {
                     if let Ok(Some((native, view))) = window.update(cx, snapshot) {
@@ -717,6 +898,35 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
         }
     })
     .detach();
+}
+
+#[cfg(feature = "fixture")]
+fn fixture_media_event(window: &NSWindow, space: bool) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::NSPoint;
+
+    let bounds = window.contentView().expect("fixture content view").bounds();
+    let center = NSPoint::new(bounds.size.width / 2., bounds.size.height / 2.);
+    let flags = NSEventModifierFlags::empty();
+    let number = window.windowNumber();
+    if space {
+        let key = ns_string!(" ");
+        for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            if let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind, center, flags, 0., number, None, key, key, false, 49,
+            ) {
+                window.sendEvent(&event);
+            }
+        }
+    } else {
+        for kind in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            if let Some(event) = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                kind, center, flags, 0., number, None, 0, 1, 1.,
+            ) {
+                window.sendEvent(&event);
+            }
+        }
+    }
 }
 
 pub fn run() {

@@ -22,9 +22,11 @@ The model takes `Event` values (`Started`, `Committed`, `Finished`, `Failed`, `T
 
 One AppKit/GPUI window owns the GPUI root, and the root owns one child WebView on the main thread. Ordinary close hides the window and vetoes destruction. Dock reopen or the Window menu orders that same window forward (deminiaturizing if needed). Minimizing and app hide use normal AppKit behavior. Quit destroys the window and WebView; next launch starts at Music Home with the same persistent store. No recovery action clears website data. The site’s account menu is the ordinary way to sign out.
 
-The native WebView occupies its own layout rectangle below the native controls. Loading/errors stay in native chrome outside that rectangle; a native child view is above its GPUI parent’s drawing and must not be covered by simulated GPUI overlays.
+The native WebView is inset below the unified AppKit toolbar and clipped to rounded corners by its own layer. The toolbar and Website Data sheets use the system appearance (Liquid Glass on macOS 26+ when built with the corresponding SDK). Loading/errors stay outside the WebView rectangle.
 
 Use a fixed named `WKWebsiteDataStore` UUID and stable bundle ID, with macOS 14 as the minimum for the named-store API. Test runs use a separate profile. Keep the view attached even while the window is hidden. Any recreation uses the same profile and a fresh event receiver so old-view callbacks cannot change the replacement.
+
+Clear Cache removes only WebKit’s disk, memory, fetch and offline application cache types. Delete All Data requires a second native sheet confirmation. It releases the old WebView and its event receiver before removing the named store using WebKit’s deletion API, then opens Home in a fresh view and store. On failure the shell leaves the view closed and offers retry through Website Data. The app never reads the cookie database or handles an account password.
 
 ## Events and state
 

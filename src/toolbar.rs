@@ -8,8 +8,8 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSImage, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarItem,
-    NSToolbarItemValidation, NSWindow, NSWindowToolbarStyle,
+    NSImage, NSTitlebarSeparatorStyle, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode,
+    NSToolbarItem, NSToolbarItemValidation, NSWindow, NSWindowToolbarStyle,
 };
 use objc2_foundation::{NSArray, NSObjectProtocol, NSString, ns_string};
 use objc2_web_kit::WKWebView;
@@ -19,16 +19,18 @@ pub enum Command {
     Back,
     Forward,
     Reload,
+    WebsiteData,
 }
 
 impl Command {
-    const ITEMS: [Self; 3] = [Self::Back, Self::Forward, Self::Reload];
+    const ITEMS: [Self; 4] = [Self::Back, Self::Forward, Self::Reload, Self::WebsiteData];
 
     fn presentation(self) -> (&'static NSString, &'static NSString) {
         match self {
             Self::Back => (ns_string!("Back"), ns_string!("chevron.backward")),
             Self::Forward => (ns_string!("Forward"), ns_string!("chevron.forward")),
             Self::Reload => (ns_string!("Reload"), ns_string!("arrow.clockwise")),
+            Self::WebsiteData => (ns_string!("Website Data"), ns_string!("internaldrive")),
         }
     }
 
@@ -61,7 +63,7 @@ define_class!(
         fn validate_item(&self, item: &NSToolbarItem) -> bool {
             let view = self.ivars().history.borrow().as_ref().and_then(Weak::load);
             match Command::from_identifier(&item.itemIdentifier()) {
-                Some(Command::Reload) => true,
+                Some(Command::Reload | Command::WebsiteData) => true,
                 Some(Command::Back) => view.is_some_and(|view| unsafe { view.canGoBack() }),
                 Some(Command::Forward) => view.is_some_and(|view| unsafe { view.canGoForward() }),
                 None => false,
@@ -115,9 +117,10 @@ impl ToolbarDelegate {
             NSImage::imageWithSystemSymbolName_accessibilityDescription(symbol, Some(label))
                 .as_deref(),
         );
+        item.setBordered(true);
         item.setEnabled(matches!(
             Command::from_identifier(id),
-            Some(Command::Reload)
+            Some(Command::Reload | Command::WebsiteData)
         ));
         unsafe {
             item.setTarget(Some(self));
@@ -137,7 +140,8 @@ impl ToolbarDelegate {
             NSToolbar::initWithIdentifier(mtm.alloc(), ns_string!("Music Window Navigation"));
         toolbar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
-        window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+        window.setToolbarStyle(NSWindowToolbarStyle::Unified);
+        window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
         window.setToolbar(Some(&toolbar));
         delegate
     }
