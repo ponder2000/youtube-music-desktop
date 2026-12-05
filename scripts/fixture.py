@@ -70,7 +70,15 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
         elif self.path == "/unsupported":
-            self.document("<title>Your browser is deprecated, please upgrade.</title>")
+            self.document(
+                """
+                <!doctype html>
+                <html lang="en">
+                  <head><title>Your browser is deprecated, please upgrade.</title></head>
+                  <body><p>Your browser is deprecated, please upgrade.</p></body>
+                </html>
+                """
+            )
         elif self.path == "/flow" and mode == "flow":
             self.document(
                 """
@@ -136,8 +144,8 @@ class App:
             self.trace.record(line.rstrip())
         self.trace.record("process output closed")
 
-    def expect(self, event, after=0):
-        prefix = f"webview {event}"
+    def expect(self, event, after=0, *, source="webview"):
+        prefix = f"{source} {event}"
         index, line = self.trace.expect(
             after,
             lambda line: line in (prefix, "process output closed")
@@ -217,6 +225,7 @@ def exercise(http, other):
     profile = uuid4()
     with launch(http.origin + "/start", profile) as app:
         app.expect("attached")
+        app.expect("toolbar attached", source="native")
         app.loaded()
         request(http, "/start")
 
@@ -227,8 +236,9 @@ def exercise(http, other):
         app.expect("blocked", blocked)
 
         http.mode = "flow"
-        navigation = app.send("reload")
-        request(http, "/flow")
+        before = http.trace.mark()
+        navigation = app.send("toolbar Reload")
+        request(http, "/flow", before)
         app.loaded(navigation)
         app.expect("popup blocked", navigation)
         _, (popup, _) = http.trace.expect(
@@ -238,7 +248,7 @@ def exercise(http, other):
             raise RuntimeError("Unexpected popup returned a window to the page")
 
         before = http.trace.mark()
-        app.send("back")
+        app.send("toolbar Back")
         request(http, "/history-back", before)
 
         before = http.trace.mark()
@@ -281,13 +291,20 @@ def main():
         raise RuntimeError("Fixture bundle missing. Run scripts/package.sh --fixture first.")
     with server() as http, server() as other:
         exercise(http, other)
+        before = http.trace.mark()
         with launch(http.origin + "/unsupported", uuid4()) as app:
             app.expect("attached")
-            app.expect("unsupported browser", app.expect("commit"))
+            request(http, "/unsupported", before)
+            unsupported = app.expect("unsupported browser", app.expect("commit"))
+            app.expect("fallback visible", unsupported, source="native")
             app.quit()
-            if "webview finish" in app.trace.since(0):
+            app.trace.expect(0, lambda line: line == "process output closed", "end of app output")
+            if any(
+                line == "webview finish" or line.startswith(("webview finish ", "webview finish:"))
+                for line in app.trace.since(0)
+            ):
                 raise RuntimeError("The unsupported browser document was reported as usable")
-    print("Fixture passed: navigation and history, blocked popup/redirect, reopen, minimize/restore, retry, persistent and isolated stores, unsupported-browser response.")
+    print("Fixture passed: native toolbar navigation and history, blocked popup/redirect, reopen, minimize/restore, retry, persistent and isolated stores, unsupported-browser fallback.")
 
 
 if __name__ == "__main__":
