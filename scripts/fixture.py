@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Exercise the packaged WebKit adapter with two local HTTP origins."""
+
+from collections import deque
+from contextlib import contextmanager
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import socket
+import subprocess
+import sys
+from threading import Condition, Thread
+from time import monotonic
+from uuid import uuid4
+
+
+TIMEOUT = 15
+EXECUTABLE = (
+    Path(__file__).resolve().parents[1]
+    / "target/fixture-bundle/Music Window.app/Contents/MacOS/music-window"
+)
+
+
+class Trace:
+    def __init__(self):
+        self.condition = Condition()
+        self.count = 0
+        self.entries = deque(maxlen=80)
+
+    def record(self, event):
+        with self.condition:
+            self.count += 1
+            self.entries.append((self.count, event))
+            self.condition.notify_all()
+
+    def mark(self):
+        with self.condition:
+            return self.count
+
+    def since(self, mark):
+        with self.condition:
+            return [event for index, event in self.entries if index > mark]
+
+    def expect(self, mark, predicate, description):
+        deadline = monotonic() + TIMEOUT
+        with self.condition:
+            while True:
+                for index, event in self.entries:
+                    if index > mark and predicate(event):
+                        return index, event
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"Timed out waiting for {description}: {self.since(mark)!r}")
+                self.condition.wait(remaining)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_GET(self):
+        self.server.trace.record((self.path, self.headers.get("Cookie", "")))
+        mode = self.server.mode
+        if self.path == "/start" and mode == "blocked":
+            self.redirect(self.server.other_origin + "/redirect-trap")
+        elif self.path == "/start" and mode == "flow":
+            self.redirect("/flow")
+        elif self.path == "/flow" and mode == "error":
+            # A rendered HTTP error page is not a main-frame transport failure.
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+        elif self.path == "/unsupported":
+            self.document("<title>Your browser is deprecated, please upgrade.</title>")
+        elif self.path == "/flow" and mode == "flow":
+            self.document(
+                """
+                <title>Popup fixture</title>
+                <script>
+                  const popup = window.open('/popup-trap');
+                  fetch(popup ? '/popup-opened' : '/popup-refused');
+                  history.pushState(null, '', '#fixture-history');
+                  window.addEventListener('popstate', () => {
+                    if (!location.hash) fetch('/history-back');
+                  });
+                </script>
+                """
+            )
+        else:
+            cookie = self.server.seed if self.path == "/start" and mode == "seed" else None
+            self.document("<title>Music Window fixture</title>", cookie)
+
+    def redirect(self, destination):
+        self.send_response(302)
+        self.send_header("Location", destination)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def document(self, html, cookie=None):
+        body = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if cookie is not None:
+            self.send_header("Set-Cookie", f"fixture={cookie}; Max-Age=3600; Path=/; SameSite=Lax")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@contextmanager
+def server():
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        http.origin = f"http://127.0.0.1:{http.server_port}"
+        http.trace = Trace()
+        http.mode = "seed"
+        http.seed = uuid4().hex
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield http
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+class App:
+    def __init__(self, process):
+        self.process = process
+        self.trace = Trace()
+        self.reader = Thread(target=self.read_output, daemon=True)
+        self.reader.start()
+
+    def read_output(self):
+        for line in iter(lambda: self.process.stdout.readline(4096), ""):
+            self.trace.record(line.rstrip())
+        self.trace.record("process output closed")
+
+    def expect(self, event, after=0):
+        prefix = f"webview {event}"
+        index, line = self.trace.expect(
+            after,
+            lambda line: line in (prefix, "process output closed")
+            or line.startswith((prefix + " ", prefix + ":")),
+            prefix,
+        )
+        if line == "process output closed":
+            raise RuntimeError(f"Application exited while waiting for {prefix}")
+        return index
+
+    def loaded(self, after=0):
+        self.expect("finish", self.expect("commit", after))
+
+    def send(self, command):
+        mark = self.trace.mark()
+        self.process.stdin.write(command + "\n")
+        self.process.stdin.flush()
+        return mark
+
+    def quit(self):
+        self.send("quit")
+        if self.process.wait(timeout=TIMEOUT) != 0:
+            raise RuntimeError(f"Application exited with status {self.process.returncode}")
+
+
+@contextmanager
+def launch(url, profile):
+    process = subprocess.Popen(
+        [EXECUTABLE, "--fixture", url, str(profile)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    app = App(process)
+    try:
+        yield app
+    except Exception:
+        print("Packaged executable output:", file=sys.stderr)
+        for line in app.trace.since(0):
+            print(line, file=sys.stderr)
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        app.reader.join(timeout=3)
+        process.stdin.close()
+        if not app.reader.is_alive():
+            process.stdout.close()
+
+
+def request(http, path, after=0):
+    return http.trace.expect(after, lambda event: event[0] == path, f"HTTP request for {path}")
+
+
+def check_relaunch(http, profile, expected_cookie):
+    before = http.trace.mark()
+    with launch(http.origin + "/probe", profile) as app:
+        app.expect("attached")
+        app.loaded()
+        _, (path, header) = http.trace.expect(before, lambda _: True, "first relaunch request")
+        cookies = SimpleCookie(header)
+        observed = cookies["fixture"].value if "fixture" in cookies else None
+        if path != "/probe" or observed != expected_cookie:
+            raise RuntimeError(f"Unexpected first relaunch request: {path}; Cookie: {header!r}")
+        app.quit()
+
+
+def exercise(http, other):
+    http.other_origin = other.origin
+    profile = uuid4()
+    with launch(http.origin + "/start", profile) as app:
+        app.expect("attached")
+        app.loaded()
+        request(http, "/start")
+
+        http.mode = "blocked"
+        before = http.trace.mark()
+        blocked = app.send("reload")
+        request(http, "/start", before)
+        app.expect("blocked", blocked)
+
+        http.mode = "flow"
+        navigation = app.send("reload")
+        request(http, "/flow")
+        app.loaded(navigation)
+        app.expect("popup blocked", navigation)
+        _, (popup, _) = http.trace.expect(
+            0, lambda event: event[0] in ("/popup-opened", "/popup-refused"), "popup result"
+        )
+        if popup == "/popup-opened":
+            raise RuntimeError("Unexpected popup returned a window to the page")
+
+        before = http.trace.mark()
+        app.send("back")
+        request(http, "/history-back", before)
+
+        before = http.trace.mark()
+        app.send("close")
+        app.expect("reopen", app.send("reopen"))
+        if any(path == "/flow" for path, _ in http.trace.since(before)):
+            raise RuntimeError("Reopening the window reloaded its document")
+
+        before = http.trace.mark()
+        app.expect("minimized", app.send("minimize"))
+        app.expect("reopen", app.send("reopen"))
+        if any(path == "/flow" for path, _ in http.trace.since(before)):
+            raise RuntimeError("Restoring the window reloaded its document")
+
+        http.mode = "error"
+        before = http.trace.mark()
+        failure = app.send("reload")
+        request(http, "/flow", before)
+        app.expect("fail", failure)
+
+        http.mode = "recovered"
+        before = http.trace.mark()
+        retry = app.send("reload")
+        request(http, "/flow", before)
+        app.loaded(retry)
+        app.quit()
+
+    check_relaunch(http, profile, http.seed)
+    check_relaunch(http, uuid4(), None)
+    if http.trace.mark() > http.trace.entries.maxlen:
+        raise RuntimeError("Primary HTTP trace overflowed")
+    if any(path == "/popup-trap" for path, _ in http.trace.since(0)):
+        raise RuntimeError("Unexpected popup reached the server")
+    if other.trace.mark():
+        raise RuntimeError("Blocked redirect reached its destination server")
+
+
+def main():
+    if not EXECUTABLE.is_file():
+        raise RuntimeError("Fixture bundle missing. Run scripts/package.sh --fixture first.")
+    with server() as http, server() as other:
+        exercise(http, other)
+        with launch(http.origin + "/unsupported", uuid4()) as app:
+            app.expect("attached")
+            app.expect("unsupported browser", app.expect("commit"))
+            app.quit()
+            if "webview finish" in app.trace.since(0):
+                raise RuntimeError("The unsupported browser document was reported as usable")
+    print("Fixture passed: navigation and history, blocked popup/redirect, reopen, minimize/restore, retry, persistent and isolated stores, unsupported-browser response.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        sys.exit(f"Fixture failed: {error}")

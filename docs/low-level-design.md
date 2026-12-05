@@ -1,0 +1,41 @@
+# Low-level design
+
+## Files and interfaces
+
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs` | App startup, GPUI window and native command routing, toolbar/status, close and reopen. |
+| `src/webview.rs` | Child view construction, retained WebKit delegate, main-frame callbacks and history/reload. |
+| `src/model.rs` | URL decisions, navigation identity and pure recovery transitions; inline unit tests. |
+| `scripts/`, `packaging/` | Build the actual bundle and exercise the native adapter with a loopback fixture. |
+
+The adapter emits owned Rust values through a main-thread queue; it does not mutate GPUI from inside an Objective-C delegate callback. The shell drains that queue, reduces the events, updates chrome, and applies any requested browser handoff after the delegate returns. The delegate answers WebKit policy callbacks synchronously and exactly once. Keep the delegate strongly owned by Rust while WebKit references it weakly.
+
+Use `async_channel` to wake the window task only when an event arrives. The load events carry the opaque identity of the `WKNavigation` that created them; the model does not own native pointers. Install the delegate before any URL is loaded. Build without IPC, initial scripts, development tools, overridden user agent or autoplay changes; the vertical slice and smoke checks assert that the user-script list is empty. Disable default popup creation at the Wry UI delegate as a second layer.
+
+Each explicit native request advances an event generation. The shell drops callbacks queued before that request, including process-exit and policy notifications. Late load callbacks also need a matching navigation identity. A newer native provisional start can supersede an expected request.
+
+The model takes `Event` values (`Started`, `Committed`, `Finished`, `Failed`, `Terminated` and policy notifications) and exposes the current `Phase`. `Policy` owns the Home URL and URL classification. `Browser` owns the Kit entity and native delegate, provides native load/reload/history/focus methods and safe observation of current URL/geometry/store, and forwards events to `Shell`. The shell has a single Retry command; if startup failed before a view could be made, it retries construction with the configured store.
+
+## Ownership
+
+One AppKit/GPUI window owns the GPUI root, and the root owns one child WebView on the main thread. Ordinary close hides the window and vetoes destruction. Dock reopen or the Window menu orders that same window forward (deminiaturizing if needed). Minimizing and app hide use normal AppKit behavior. Quit destroys the window and WebView; next launch starts at Music Home with the same persistent store. No recovery action clears website data. The site’s account menu is the ordinary way to sign out.
+
+The native WebView occupies its own layout rectangle below the native controls. Loading/errors stay in native chrome outside that rectangle; a native child view is above its GPUI parent’s drawing and must not be covered by simulated GPUI overlays.
+
+Use a fixed named `WKWebsiteDataStore` UUID and stable bundle ID, with macOS 14 as the minimum for the named-store API. Test runs use a separate profile. Keep the view attached even while the window is hidden. Any recreation uses the same profile and a fresh event receiver so old-view callbacks cannot change the replacement.
+
+## Events and state
+
+* Document start marks a navigation active and shows `Loading` in the status bar. Commit updates the last trusted Music URL and marks that navigation committed; finish marks it `Ready`. The page can render while the shell is still waiting for finish.
+* Retire the active navigation before issuing an explicit load or retry, then bind the returned `WKNavigation` before draining asynchronous events. Ignore a previous failure or finish both before and after the new provisional start. An ordinary site navigation establishes its identity at provisional start. For Back and Forward, a nil/no-op or same-document move must not create a permanent loading state.
+* A matching main-frame transport failure marks it `Failed`; ignore cancellation and stale events for older navigations. Classify offline only on the documented offline error. An HTTP document that successfully renders remains the site’s responsibility.
+* The native navigation delegate recognizes YouTube Music’s current unsupported-browser document title on the Music origin. It reports `UnsupportedBrowser` rather than finishing the load successfully; the shell keeps Open in Browser available. This is a limited detection of the known HTTP 200 error page, without inspecting or injecting into the DOM.
+* Content-process termination invalidates the active navigation and marks `Terminated`. Recovery is explicit; Retry loads the safe current or last useful site URL, otherwise Home. There is no automatic reload loop.
+* A soft slow-load message leaves Retry and Open in Browser available. A watchdog (if used) is keyed to the current navigation and cannot turn a successfully loaded page into an error.
+* Back and Forward call native `WKWebView` history directly (the Kit convenience methods evaluate scripts). Read the current WebKit URL at browser fallback time so client-side navigation is reflected. Accept only a trusted Music URL, otherwise use Home. Browser errors are surfaced without disturbing the current page.
+* No events come from JavaScript, so media capability, stale page messages, malformed payloads, and script timeouts cannot participate in core state.
+
+## Navigation boundary
+
+Parse and compare the URL scheme, host and port; reject user info and untrusted protocols. Only standard-port HTTPS on `music.youtube.com`, `accounts.google.com`, `consent.youtube.com` and `consent.google.com` can occupy the production main frame. Do not apply this origin list to subresources or ordinary subframes. Cancel popup creation, redirects out of the allowlist, downloads and custom-protocol launches. Only a link navigation from the main frame is eligible for an external HTTP(S) handoff, and opening it requires a native user action. A first-party account popup can be reported as unavailable with a Music browser fallback. Never forward embedded account URLs or their tokens as the fallback. Do not put account URLs in logs or status.

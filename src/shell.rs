@@ -1,0 +1,769 @@
+extern crate gpui_kit as gpui;
+
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+use gpui::{
+    App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, Menu, MenuItem,
+    OsAction, ParentElement, Render, Role, StatefulInteractiveElement, Styled, Task, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
+};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSView, NSWindow, NSWorkspace};
+use objc2_foundation::{NSString, NSURL};
+use url::Url;
+use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+use crate::{
+    model::{BrowserEvent, Event, Failure, Model, Phase, Policy},
+    toolbar::{Command, ToolbarDelegate},
+    webview::Browser,
+};
+
+const MUSIC_WINDOW: &str = "Music Window";
+const PRODUCTION_PROFILE: [u8; 16] =
+    *uuid::uuid!("4e8f2a75-be97-4818-a03d-720577a70ca6").as_bytes();
+
+actions!(
+    music_window,
+    [
+        Back,
+        Forward,
+        Reload,
+        OpenInBrowser,
+        FocusPage,
+        ShowWindow,
+        CloseWindow,
+        Minimize,
+        HideApp,
+        Quit,
+        Cut,
+        CopyText,
+        Paste,
+        SelectAll,
+    ]
+);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    Smoke,
+    #[cfg(feature = "fixture")]
+    Fixture,
+}
+
+struct Launch {
+    mode: Mode,
+    profile: Option<[u8; 16]>,
+    policy: Policy,
+}
+
+impl Launch {
+    fn parse() -> Result<Self, &'static str> {
+        let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+        match args.as_slice() {
+            [] => Ok(Self {
+                mode: Mode::Normal,
+                profile: Some(PRODUCTION_PROFILE),
+                policy: Policy::production(),
+            }),
+            [flag] if flag == "--smoke" => Ok(Self {
+                mode: Mode::Smoke,
+                profile: None,
+                policy: Policy::production(),
+            }),
+            #[cfg(feature = "fixture")]
+            [flag, url, uuid] if flag == "--fixture" => {
+                let url = url.to_str().ok_or("invalid fixture URL")?;
+                let policy = fixture_policy(url)?;
+                let profile = uuid::Uuid::parse_str(uuid.to_str().ok_or("invalid fixture UUID")?)
+                    .map_err(|_| "invalid fixture UUID")?
+                    .into_bytes();
+                if profile == PRODUCTION_PROFILE {
+                    return Err("fixture UUID must differ from the production UUID");
+                }
+                Ok(Self {
+                    mode: Mode::Fixture,
+                    profile: Some(profile),
+                    policy,
+                })
+            }
+            _ => {
+                #[cfg(feature = "fixture")]
+                return Err("usage: music-window [--smoke | --fixture URL UUID]");
+                #[cfg(not(feature = "fixture"))]
+                return Err("usage: music-window [--smoke]");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "fixture")]
+fn fixture_policy(url: &str) -> Result<Policy, &'static str> {
+    // URL parsing canonicalizes alternate IPv4 forms, so check the literal authority first.
+    let port = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.split(['/', '?', '#']).next());
+    if !port
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|digit| digit.is_ascii_digit()))
+        || url.chars().any(char::is_control)
+        || url.contains('\\')
+        || url.trim() != url
+    {
+        return Err("fixture URL must use http://127.0.0.1 with an explicit port");
+    }
+    let home = Url::parse(url).map_err(|_| "invalid fixture URL")?;
+    Policy::fixture(home)
+}
+
+struct Shell {
+    launch: Launch,
+    model: Model,
+    browser: Option<Browser>,
+    toolbar_delegate: Option<Retained<ToolbarDelegate>>,
+    events: Option<Task<()>>,
+    status: Option<&'static str>,
+    external: Option<Url>,
+    attached: bool,
+    committed: bool,
+}
+
+impl Shell {
+    fn new(launch: Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self {
+            launch,
+            model: Model::new(),
+            browser: None,
+            toolbar_delegate: None,
+            events: None,
+            status: None,
+            external: None,
+            attached: false,
+            committed: false,
+        };
+        if let Some(native) = native_window(window) {
+            let (sender, receiver) = async_channel::unbounded();
+            shell.toolbar_delegate = Some(ToolbarDelegate::install(&native, sender));
+            cx.spawn_in(window, async move |shell, cx| {
+                while let Ok(command) = receiver.recv().await {
+                    let result = cx.update(|window, cx| {
+                        shell.update(cx, |shell, cx| match command {
+                            Command::Back => shell.history(false, cx),
+                            Command::Forward => shell.history(true, cx),
+                            Command::Reload => shell.retry(window, cx),
+                        })
+                    });
+                    if !matches!(result, Ok(Ok(()))) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        shell.build(window, cx);
+        shell
+    }
+
+    fn report(&self, line: &'static str) {
+        if self.launch.mode != Mode::Normal {
+            println!("{line}");
+        }
+    }
+
+    fn build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = None;
+        self.external = None;
+        self.attached = false;
+        self.committed = false;
+        let (sender, receiver) = async_channel::unbounded();
+        let Ok(browser) = Browser::build(
+            window,
+            cx,
+            self.launch.profile,
+            self.launch.policy.clone(),
+            sender,
+        ) else {
+            self.fail("Web view couldn’t start.");
+            cx.notify();
+            return;
+        };
+        self.browser = Some(browser);
+        self.events = Some(cx.spawn_in(window, async move |shell, cx| {
+            while let Ok(event) = receiver.recv().await {
+                let result =
+                    cx.update(|_, cx| shell.update(cx, |shell, cx| shell.handle_event(event, cx)));
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }));
+
+        // GPUI delivers frame callbacks before drawing; give the Kit child a frame to lay out.
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, Self::attach);
+        });
+        cx.notify();
+    }
+
+    fn attach(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(browser) = self
+            .browser
+            .as_ref()
+            .filter(|browser| self.launch.mode == Mode::Normal || browser.attached())
+        else {
+            self.events = None;
+            self.browser = None;
+            self.fail("Web view couldn’t attach.");
+            cx.notify();
+            return;
+        };
+        browser.focus();
+        self.attached = true;
+        if browser
+            .native_window()
+            .and_then(|window| window.toolbar())
+            .is_some_and(|toolbar| toolbar.isVisible() && toolbar.items().count() == 3)
+        {
+            self.report("native toolbar attached");
+        }
+        self.report("webview attached");
+        self.navigate(true, cx);
+    }
+
+    fn fail(&mut self, message: &'static str) {
+        self.status = Some(message);
+        self.report("webview fail");
+    }
+
+    fn handle_event(&mut self, event: BrowserEvent, cx: &mut Context<Self>) {
+        if let Event::Finished(id) = event.event {
+            // WebKit can deliver the finish callback before it publishes the final document title.
+            let timer = cx.background_executor().timer(Duration::from_millis(200));
+            cx.spawn(async move |shell, cx| {
+                timer.await;
+                let _ = shell.update(cx, |shell, cx| {
+                    let Some(browser) = shell.browser.as_ref() else {
+                        return;
+                    };
+                    let event_kind = match browser.unsupported_page(&shell.launch.policy) {
+                        Some(url) => Event::Failed(id, Failure::UnsupportedBrowser, Some(url)),
+                        None => Event::Finished(id),
+                    };
+                    shell.apply_event(
+                        BrowserEvent {
+                            event: event_kind,
+                            ..event
+                        },
+                        cx,
+                    );
+                });
+            })
+            .detach();
+            return;
+        }
+        self.apply_event(event, cx);
+    }
+
+    fn apply_event(&mut self, event: BrowserEvent, cx: &mut Context<Self>) {
+        let Some(event) = self
+            .browser
+            .as_ref()
+            .and_then(|browser| event.for_generation(browser.generation()))
+        else {
+            return;
+        };
+        let changed = self.model.apply(&event, &self.launch.policy);
+        match event {
+            Event::ResponseStatus(status) => {
+                if self.launch.mode != Mode::Normal {
+                    println!("webview response HTTP {status}");
+                }
+                return;
+            }
+            Event::External(url) => {
+                self.external = Some(url);
+                self.status = Some("External link.");
+                self.report("webview blocked");
+            }
+            Event::Blocked => {
+                self.external = None;
+                self.status = Some("Navigation blocked.");
+                self.report("webview blocked");
+            }
+            Event::PopupBlocked { user_link } => {
+                if user_link {
+                    self.external = None;
+                    self.status = Some("Popup blocked. Use Open in Browser if needed.");
+                }
+                self.report("webview popup blocked");
+            }
+            _ if !changed => return,
+            Event::Started(_) => {
+                self.status = None;
+                self.external = None;
+                self.committed = false;
+            }
+            Event::Committed(_, url) => {
+                self.committed = url
+                    .as_ref()
+                    .is_some_and(|url| self.launch.policy.is_site(url));
+                if self.launch.mode != Mode::Smoke || self.committed {
+                    self.report("webview commit");
+                }
+            }
+            Event::Finished(_) => {
+                if self.launch.mode != Mode::Smoke {
+                    self.report("webview finish");
+                } else if self.committed && self.browser.as_ref().is_some_and(Browser::attached) {
+                    self.report("webview finish");
+                    self.report("webview smoke passed");
+                    cx.quit();
+                }
+            }
+            Event::Failed(..) if self.model.phase() == Phase::Ready => {}
+            Event::Failed(_, Failure::UnsupportedBrowser, _) => {
+                self.status = None;
+                if let Some(browser) = &self.browser {
+                    browser.set_hidden(true);
+                }
+                self.report("webview unsupported browser");
+                if self.launch.mode == Mode::Smoke {
+                    eprintln!("YouTube Music rejected the system WebView.");
+                    std::process::exit(1);
+                }
+            }
+            Event::Failed(..) | Event::Terminated => {
+                self.status = None;
+                self.report("webview fail");
+            }
+        }
+        cx.notify();
+    }
+
+    fn navigate(&mut self, home: bool, cx: &mut Context<Self>) {
+        let Some(browser) = &self.browser else { return };
+        let current = browser.current_url();
+        let can_reload = !home
+            && current.is_some()
+            && self.status.is_none()
+            && !matches!(self.model.phase(), Phase::Failed(_) | Phase::Terminated);
+        self.status = None;
+        self.external = None;
+        self.committed = false;
+        self.model.retire();
+        browser.set_hidden(false);
+        let id = if can_reload {
+            browser.reload()
+        } else if home {
+            browser.load(self.launch.policy.home())
+        } else {
+            let url = self
+                .model
+                .recovery_url(current.as_ref(), &self.launch.policy);
+            browser.load(&url)
+        };
+        if let Some(id) = id {
+            self.model.expect(id);
+        } else {
+            self.fail("Page couldn’t load.");
+        }
+        cx.notify();
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.attached {
+            self.navigate(false, cx);
+        } else if self.browser.is_none() {
+            self.build(window, cx);
+        }
+    }
+
+    fn history(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(browser) = self.browser.as_ref() else {
+            return;
+        };
+        let id = if forward {
+            browser.forward()
+        } else {
+            browser.back()
+        };
+        if let Some(id) = id {
+            self.model.expect_history(id);
+            self.external = None;
+            self.status = None;
+            cx.notify();
+        }
+        browser.focus();
+    }
+
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        let current = self.browser.as_ref().and_then(Browser::current_url);
+        self.open_url(self.launch.policy.browser_url(current.as_ref()), cx);
+    }
+
+    fn open_url(&mut self, url: Url, cx: &mut Context<Self>) {
+        const BROWSER_ERROR: &str = "Couldn’t open the default browser.";
+        let opened = NSURL::URLWithString(&NSString::from_str(url.as_str()))
+            .is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+        if !opened {
+            self.status = Some(BROWSER_ERROR);
+        } else if self.status == Some(BROWSER_ERROR) {
+            self.status = None;
+        }
+        cx.notify();
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let (bg, fg) = if dark {
+            (0x1e1e1e, 0xf0f0f0)
+        } else {
+            (0xf9f9f9, 0x1f1f1f)
+        };
+        let phase = self.model.phase();
+        let status = self.status.unwrap_or(match phase {
+            Phase::Loading => "Loading…",
+            Phase::Ready => "",
+            Phase::Failed(Failure::Offline) => "You’re offline.",
+            Phase::Failed(Failure::UnsupportedBrowser) => {
+                "YouTube Music blocks this WebView. Use Open in Browser."
+            }
+            Phase::Failed(_) => "Page couldn’t load.",
+            Phase::Terminated => "The web process stopped.",
+        });
+        let accent = rgb(if dark { 0x78b4ff } else { 0x0056b3 });
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(bg))
+            .text_color(rgb(fg));
+        if phase == Phase::Failed(Failure::UnsupportedBrowser) {
+            return root.items_center().justify_center().px_8().child(
+                div()
+                    .max_w(px(390.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .text_center()
+                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).child("Listen in your browser"))
+                    .child(div().text_sm().child(self.status.unwrap_or(
+                        "YouTube Music doesn’t support this embedded WebView. Open the site in your browser to sign in and play music."
+                    )))
+                    .child(div()
+                        .id("browser-fallback")
+                        .role(Role::Button)
+                        .aria_label("Open YouTube Music in Browser")
+                        .text_color(accent)
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .child("Open in Browser ↗")
+                        .on_click(cx.listener(|shell, _, _, cx| shell.open_in_browser(cx)))),
+            );
+        }
+        root.children((!status.is_empty()).then(|| {
+            div()
+                .px_3()
+                .py_1()
+                .text_sm()
+                .child(status)
+                .children(self.external.as_ref().map(|_| {
+                    div()
+                        .id("open-external")
+                        .role(Role::Button)
+                        .text_color(accent)
+                        .cursor_pointer()
+                        .child("Open Link ↗")
+                        .on_click(cx.listener(|shell, _, _, cx| {
+                            if let Some(url) = shell.external.clone() {
+                                shell.open_url(url, cx);
+                            }
+                        }))
+                }))
+        }))
+        .child(
+            div()
+                .flex_1()
+                .min_h(px(0.0))
+                .children(self.browser.as_ref().map(Browser::entity)),
+        )
+    }
+}
+
+fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+    let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    // The live GPUI Window borrows its AppKit content view through this handle.
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    view.window()
+}
+
+fn restore(native: &NSWindow) {
+    if native.isMiniaturized() {
+        native.deminiaturize(None);
+    }
+    native.makeKeyAndOrderFront(None);
+}
+
+fn show_window(window: &mut Window, cx: &mut Context<Shell>) {
+    if let Some(native) = native_window(window) {
+        // AppKit may request a frame synchronously while making this window key.
+        window.spawn(cx, async move |_| restore(&native)).detach();
+    }
+}
+
+fn on_window_action<A: gpui::Action>(
+    cx: &mut App,
+    window: WindowHandle<Shell>,
+    action: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + Copy + 'static,
+) {
+    cx.on_action(move |_: &A, cx| {
+        // GPUI removes the active window from its registry during action dispatch.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, action);
+        });
+    });
+}
+
+fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
+    on_window_action::<Back>(cx, window, |shell, _, cx| shell.history(false, cx));
+    on_window_action::<Forward>(cx, window, |shell, _, cx| shell.history(true, cx));
+    on_window_action::<Reload>(cx, window, Shell::retry);
+    on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
+    on_window_action::<FocusPage>(cx, window, |shell, _, _| {
+        if let Some(browser) = &shell.browser {
+            browser.focus();
+        }
+    });
+    on_window_action::<ShowWindow>(cx, window, |_, window, cx| show_window(window, cx));
+    on_window_action::<CloseWindow>(cx, window, |_, window, cx| {
+        if let Some(native) = native_window(window) {
+            // Call through AppKit so the red button, Cmd-W and fixture use the same veto.
+            window
+                .spawn(cx, async move |_| native.performClose(None))
+                .detach();
+        }
+    });
+    on_window_action::<Minimize>(cx, window, |_, window, cx| {
+        if let Some(native) = native_window(window) {
+            window
+                .spawn(cx, async move |_| native.miniaturize(None))
+                .detach();
+        }
+    });
+    cx.on_action(|_: &HideApp, cx| cx.hide());
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([
+        KeyBinding::new("cmd-[", Back, None),
+        KeyBinding::new("cmd-]", Forward, None),
+        KeyBinding::new("cmd-r", Reload, None),
+        KeyBinding::new("cmd-shift-o", OpenInBrowser, None),
+        KeyBinding::new("cmd-shift-l", FocusPage, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-h", HideApp, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("cmd-c", CopyText, None),
+        KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("cmd-a", SelectAll, None),
+    ]);
+    cx.set_menus([
+        Menu::new(MUSIC_WINDOW).items([
+            MenuItem::action("Hide Music Window", HideApp),
+            MenuItem::action("Quit Music Window", Quit),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Cut", Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", CopyText, OsAction::Copy),
+            MenuItem::os_action("Paste", Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Back", Back),
+            MenuItem::action("Forward", Forward),
+            MenuItem::action("Reload or Retry", Reload),
+            MenuItem::action("Open in Browser", OpenInBrowser),
+            MenuItem::action("Focus Page", FocusPage),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Show Music Window", ShowWindow),
+            MenuItem::action("Minimize", Minimize),
+            MenuItem::action("Close", CloseWindow),
+        ]),
+    ]);
+}
+
+#[cfg(feature = "fixture")]
+fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
+    use std::io::BufRead as _;
+
+    // shortcut: one delayed AppKit state check for fixture animations; use native notifications if needed.
+    const ANIMATION: Duration = Duration::from_secs(1);
+    let (sender, receiver) = async_channel::unbounded();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if sender.send_blocking(line).is_err() {
+                return;
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        let mut hidden = None;
+        let snapshot = |shell: &mut Shell, window: &mut Window, _: &mut Context<Shell>| {
+            let browser = shell.browser.as_ref()?;
+            Some((native_window(window)?, browser.entity().entity_id()))
+        };
+        while let Ok(line) = receiver.recv().await {
+            match line.trim() {
+                "reload" => {
+                    cx.update(|cx| cx.dispatch_action(&Reload));
+                }
+                "back" => {
+                    cx.update(|cx| cx.dispatch_action(&Back));
+                }
+                "close" => {
+                    if let Ok(Some((native, view))) = window.update(cx, snapshot) {
+                        native.performClose(None);
+                        hidden = (!native.isVisible()).then_some((native, view));
+                    }
+                }
+                "minimize" => {
+                    if let Ok(Some((native, view))) = window.update(cx, snapshot) {
+                        native.miniaturize(None);
+                        if !native.isMiniaturized() {
+                            cx.background_executor().timer(ANIMATION).await;
+                        }
+                        hidden = if native.isMiniaturized() {
+                            println!("webview minimized");
+                            Some((native, view))
+                        } else {
+                            None
+                        };
+                    }
+                }
+                "reopen" => {
+                    let Ok(Some(native)) = window.update(cx, |_, window, _| native_window(window))
+                    else {
+                        continue;
+                    };
+                    restore(&native);
+                    if native.isMiniaturized() || !native.isVisible() {
+                        cx.background_executor().timer(ANIMATION).await;
+                    }
+                    let expected_view = hidden.take().and_then(|(hidden, view)| {
+                        (Retained::as_ptr(&hidden) == Retained::as_ptr(&native)).then_some(view)
+                    });
+                    let _ = window.update(cx, |shell, _, _| {
+                        let still_attached = shell.browser.as_ref().is_some_and(|browser| {
+                            expected_view == Some(browser.entity().entity_id())
+                                && browser.attached()
+                                && browser.native_window().is_some_and(|parent| {
+                                    Retained::as_ptr(&parent) == Retained::as_ptr(&native)
+                                })
+                        });
+                        if native.isVisible() && still_attached {
+                            shell.report("webview reopen");
+                        }
+                    });
+                }
+                "quit" => {
+                    cx.update(|cx| cx.quit());
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .detach();
+}
+
+pub fn run() {
+    let launch = match Launch::parse() {
+        Ok(launch) => launch,
+        Err(reason) => {
+            eprintln!("{reason}");
+            std::process::exit(2);
+        }
+    };
+    let mode = launch.mode;
+    let window = Rc::new(Cell::<Option<WindowHandle<Shell>>>::new(None));
+    let reopen = window.clone();
+    let app = gpui::application();
+    app.on_reopen(move |cx| {
+        if let Some(window) = reopen.get() {
+            let _ = window.update(cx, |_, window, cx| show_window(window, cx));
+        }
+    });
+    app.run(move |cx| {
+        let Ok(handle) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::centered(
+                    None,
+                    size(px(1000.0), px(700.0)),
+                    cx,
+                )),
+                window_min_size: Some(size(px(700.0), px(480.0))),
+                ..WindowOptions::default()
+            },
+            |window, cx| {
+                window.set_window_title(MUSIC_WINDOW);
+                window.on_window_should_close(cx, |window, _| {
+                    if let Some(native) = native_window(window) {
+                        native.orderOut(None);
+                    }
+                    false
+                });
+                cx.new(|cx| Shell::new(launch, window, cx))
+            },
+        ) else {
+            eprintln!("Couldn’t open Music Window.");
+            if mode == Mode::Smoke {
+                std::process::exit(1);
+            }
+            cx.quit();
+            return;
+        };
+        window.set(Some(handle));
+        install_menus(handle, cx);
+        #[cfg(feature = "fixture")]
+        if mode == Mode::Fixture {
+            fixture_commands(handle, cx);
+        }
+        if mode == Mode::Smoke {
+            let timer = cx.background_executor().timer(Duration::from_secs(45));
+            cx.spawn(async move |_| {
+                timer.await;
+                eprintln!("webview fail (smoke timed out)");
+                std::process::exit(1);
+            })
+            .detach();
+        }
+        cx.activate(true);
+    });
+}
+
+#[cfg(all(test, feature = "fixture"))]
+mod tests {
+    use super::fixture_policy;
+
+    #[test]
+    fn fixture_requires_literal_ipv4_loopback() {
+        assert!(fixture_policy("http://127.0.0.1:1234/start").is_ok());
+        for url in [
+            "http://127.1:1234/",
+            "http://2130706433:1234/",
+            "http://127.0.0.1:1234@localhost/",
+            "http://127.0.0.1:1234\\start",
+        ] {
+            assert!(fixture_policy(url).is_err(), "{url}");
+        }
+    }
+}

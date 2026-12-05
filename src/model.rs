@@ -1,0 +1,537 @@
+use url::Url;
+
+pub const HOME: &str = "https://music.youtube.com/";
+pub type NavigationId = usize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavigationKind {
+    MainFrame { user_link: bool },
+    Subframe,
+    Popup,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Block,
+    OpenExternal(Url),
+}
+
+#[derive(Clone)]
+pub struct Policy {
+    home: Url,
+}
+
+impl Policy {
+    pub fn production() -> Self {
+        Self {
+            home: Url::parse(HOME).expect("Music Home is a valid URL"),
+        }
+    }
+
+    #[cfg(feature = "fixture")]
+    pub fn fixture(home: Url) -> Result<Self, &'static str> {
+        if home.scheme() != "http"
+            || home.host_str() != Some("127.0.0.1")
+            || home.port().is_none()
+            || !has_no_credentials(&home)
+        {
+            return Err("fixture Home requires an HTTP loopback URL with an explicit port");
+        }
+        Ok(Self { home })
+    }
+
+    pub fn home(&self) -> &Url {
+        &self.home
+    }
+
+    pub fn decide(&self, target: &str, kind: NavigationKind) -> Decision {
+        if kind == NavigationKind::Popup
+            || target.trim() != target
+            || target.chars().any(char::is_control)
+        {
+            return Decision::Block;
+        }
+
+        let Ok(url) = Url::parse(target) else {
+            return Decision::Block;
+        };
+        if kind == NavigationKind::Subframe
+            && (matches!(url.scheme(), "blob" | "data")
+                || matches!(target, "about:blank" | "about:srcdoc"))
+        {
+            return Decision::Allow;
+        }
+        if !matches!(url.scheme(), "http" | "https")
+            || !has_no_credentials(&url)
+            || !target.split_once("://").is_some_and(|(_, rest)| {
+                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                !authority.is_empty() && !authority.contains(['@', '\\'])
+            })
+        {
+            return Decision::Block;
+        }
+        if kind == NavigationKind::Subframe || self.is_site(&url) {
+            return Decision::Allow;
+        }
+
+        let host = url.host_str().unwrap_or_default();
+        let first_party = matches!(
+            host.trim_end_matches('.'),
+            "music.youtube.com"
+                | "accounts.google.com"
+                | "consent.youtube.com"
+                | "consent.google.com"
+        );
+        if first_party {
+            return if self.home.scheme() == "https"
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && !host.ends_with('.')
+            {
+                Decision::Allow
+            } else {
+                Decision::Block
+            };
+        }
+        if kind == (NavigationKind::MainFrame { user_link: true }) && url.host() != self.home.host()
+        {
+            return Decision::OpenExternal(url);
+        }
+        Decision::Block
+    }
+
+    pub fn browser_url(&self, current: Option<&Url>) -> Url {
+        current
+            .filter(|url| self.is_site(url))
+            .unwrap_or(&self.home)
+            .clone()
+    }
+
+    pub fn is_site(&self, url: &Url) -> bool {
+        url.scheme() == self.home.scheme()
+            && has_no_credentials(url)
+            && url.origin() == self.home.origin()
+    }
+}
+
+fn has_no_credentials(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Offline,
+    Navigation,
+    Cancelled,
+    UnsupportedBrowser,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Started(NavigationId),
+    Committed(NavigationId, Option<Url>),
+    ResponseStatus(u16),
+    Finished(NavigationId),
+    Failed(NavigationId, Failure, Option<Url>),
+    Terminated,
+    Blocked,
+    PopupBlocked { user_link: bool },
+    External(Url),
+}
+
+pub struct BrowserEvent {
+    pub generation: u64,
+    pub event: Event,
+}
+
+impl BrowserEvent {
+    pub fn for_generation(self, current: u64) -> Option<Event> {
+        (self.generation == current).then_some(self.event)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Loading,
+    Ready,
+    Failed(Failure),
+    Terminated,
+}
+
+enum Navigation {
+    Idle,
+    Retired,
+    Expected(NavigationId),
+    Active(NavigationId),
+}
+
+impl Navigation {
+    fn matches(&self, id: NavigationId) -> bool {
+        matches!(*self, Self::Expected(current) | Self::Active(current) if current == id)
+    }
+}
+
+pub struct Model {
+    phase: Phase,
+    navigation: Navigation,
+    latest: NavigationId,
+    has_document: bool,
+    last_site: Option<Url>,
+    failed_site: Option<Url>,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Model {
+    pub fn new() -> Self {
+        Self {
+            phase: Phase::Loading,
+            navigation: Navigation::Idle,
+            latest: 0,
+            has_document: false,
+            last_site: None,
+            failed_site: None,
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn retire(&mut self) {
+        self.navigation = Navigation::Retired;
+    }
+
+    pub fn expect(&mut self, id: NavigationId) {
+        // Pin queued events to the explicit request, but wait for a document start to show Loading.
+        self.latest = id;
+        self.navigation = Navigation::Expected(id);
+    }
+
+    pub fn expect_history(&mut self, id: NavigationId) {
+        self.expect(id);
+        // Same-document history moves need not produce a provisional start.
+        if self.phase == Phase::Loading && self.has_document {
+            self.phase = Phase::Ready;
+        }
+    }
+
+    pub fn apply(&mut self, event: &Event, policy: &Policy) -> bool {
+        match event {
+            Event::Started(id) => {
+                match self.navigation {
+                    Navigation::Retired => return false,
+                    _ if *id < self.latest => return false,
+                    Navigation::Active(current) if current == *id => return false,
+                    Navigation::Idle if self.latest == *id => return false,
+                    _ => {}
+                }
+                self.latest = *id;
+                self.navigation = Navigation::Active(*id);
+                self.phase = Phase::Loading;
+            }
+            Event::Committed(id, url) if self.navigation.matches(*id) => {
+                self.navigation = Navigation::Active(*id);
+                self.has_document = true;
+                if let Some(url) = url.as_ref().filter(|url| policy.is_site(url)) {
+                    self.last_site = Some(url.clone());
+                }
+            }
+            Event::Finished(id) if self.navigation.matches(*id) => {
+                self.navigation = Navigation::Idle;
+                self.has_document = true;
+                self.phase = Phase::Ready;
+            }
+            Event::Failed(id, failure, url) if self.navigation.matches(*id) => {
+                self.navigation = Navigation::Idle;
+                self.failed_site = url.as_ref().filter(|url| policy.is_site(url)).cloned();
+                self.phase = match failure {
+                    Failure::Cancelled if self.has_document => Phase::Ready,
+                    Failure::Cancelled => Phase::Failed(Failure::Navigation),
+                    other => Phase::Failed(*other),
+                };
+            }
+            Event::Terminated => {
+                self.retire();
+                self.has_document = false;
+                self.phase = Phase::Terminated;
+            }
+            Event::ResponseStatus(_) | Event::Blocked | Event::PopupBlocked { .. } | Event::External(_) => {}
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn recovery_url(&self, current: Option<&Url>, policy: &Policy) -> Url {
+        if matches!(self.phase, Phase::Failed(_))
+            && let Some(url) = self.failed_site.as_ref().filter(|url| policy.is_site(url))
+        {
+            return url.clone();
+        }
+        let safe_current = current.filter(|url| policy.is_site(url));
+        policy.browser_url(safe_current.or(self.last_site.as_ref()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLICK: NavigationKind = NavigationKind::MainFrame { user_link: true };
+    const REDIRECT: NavigationKind = NavigationKind::MainFrame { user_link: false };
+
+    #[test]
+    fn main_frame_policy_checks_origins_and_only_hands_off_clicked_web_links() {
+        let policy = Policy::production();
+        for target in [
+            HOME,
+            "https://music.youtube.com:443/watch?v=1",
+            "https://accounts.google.com/signin",
+            "https://consent.youtube.com/",
+            "https://consent.google.com/",
+        ] {
+            assert_eq!(policy.decide(target, REDIRECT), Decision::Allow, "{target}");
+        }
+        for target in [
+            "https://music.youtube.com:444/",
+            "http://accounts.google.com/",
+            "https://accounts.google.com./signin?token=private",
+            "https://user@music.youtube.com/",
+            "https://@music.youtube.com/",
+            "https:///music.youtube.com/",
+            "not a URL",
+            "javascript:alert(1)",
+            "file:///etc/hosts",
+        ] {
+            assert_eq!(policy.decide(target, CLICK), Decision::Block, "{target}");
+        }
+        let external = "https://music.youtube.com.example.com/link";
+        assert_eq!(policy.decide(external, REDIRECT), Decision::Block);
+        assert_eq!(
+            policy.decide(external, CLICK),
+            Decision::OpenExternal(Url::parse(external).unwrap())
+        );
+    }
+
+    #[test]
+    fn popups_are_cancelled_and_subframes_can_load_off_origin() {
+        let policy = Policy::production();
+        for target in [HOME, "https://accounts.google.com/", "https://example.com/"] {
+            assert_eq!(
+                policy.decide(target, NavigationKind::Popup),
+                Decision::Block
+            );
+        }
+        assert_eq!(
+            policy.decide("https://example.com/", NavigationKind::Subframe),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.decide("mailto:example@example.com", NavigationKind::Subframe),
+            Decision::Block
+        );
+    }
+
+    #[test]
+    fn browser_fallback_uses_only_current_music_url() {
+        let policy = Policy::production();
+        let current = Url::parse("https://music.youtube.com/watch?v=same-document").unwrap();
+        assert_eq!(policy.browser_url(Some(&current)), current);
+
+        for target in [
+            "https://accounts.google.com/signin?token=private",
+            "https://consent.youtube.com/",
+            "https://music.youtube.com:8080/",
+            "https://user@music.youtube.com/",
+            "blob:https://music.youtube.com/id",
+        ] {
+            let url = Url::parse(target).unwrap();
+            assert_eq!(policy.browser_url(Some(&url)).as_str(), HOME, "{target}");
+        }
+        assert_eq!(policy.browser_url(None).as_str(), HOME);
+    }
+
+    #[test]
+    fn reload_rejects_stale_events_before_and_after_new_start() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        assert_eq!(model.phase(), Phase::Loading);
+        assert!(model.apply(&Event::Started(1), &policy));
+        model.retire();
+        assert!(!model.apply(&Event::Finished(1), &policy));
+
+        model.expect(2);
+        assert!(!model.apply(&Event::Started(1), &policy));
+        assert!(!model.apply(&Event::Failed(1, Failure::Offline, None), &policy));
+        assert!(!model.apply(&Event::Failed(1, Failure::Cancelled, None), &policy));
+        assert!(model.apply(&Event::Started(2), &policy));
+        assert!(!model.apply(&Event::Finished(1), &policy));
+        assert!(!model.apply(&Event::Failed(1, Failure::Navigation, None), &policy));
+        assert!(!model.apply(&Event::Failed(1, Failure::Cancelled, None), &policy));
+        assert_eq!(model.phase(), Phase::Loading);
+        assert!(model.apply(&Event::Finished(2), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+        assert!(model.apply(&Event::Started(4), &policy));
+        assert!(model.apply(&Event::Failed(4, Failure::Offline, None), &policy));
+        assert_eq!(model.phase(), Phase::Failed(Failure::Offline));
+    }
+
+    #[test]
+    fn queued_process_exit_and_policy_events_cannot_overwrite_a_retry() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        model.expect(2);
+        for event in [
+            Event::Terminated,
+            Event::Blocked,
+            Event::External(Url::parse("https://example.com/").unwrap()),
+        ] {
+            assert!(
+                BrowserEvent {
+                    generation: 1,
+                    event
+                }
+                .for_generation(2)
+                .is_none()
+            );
+        }
+        assert!(model.apply(&Event::Started(2), &policy));
+        assert!(model.apply(&Event::Finished(2), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn history_supersedes_a_pending_load_without_waiting_on_same_document_moves() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Committed(1, None), &policy));
+        model.expect(2);
+        model.expect_history(3);
+        assert_eq!(model.phase(), Phase::Ready);
+        assert!(!model.apply(&Event::Started(2), &policy));
+        assert!(model.apply(&Event::Started(4), &policy));
+        assert!(!model.apply(&Event::Finished(3), &policy));
+        assert!(model.apply(&Event::Finished(4), &policy));
+    }
+
+    #[test]
+    fn termination_recovers_to_current_music_or_last_music_commit() {
+        let policy = Policy::production();
+        let mut model = Model::default();
+        let listening = Url::parse("https://music.youtube.com/playlist?list=1").unwrap();
+        let account = Url::parse("https://accounts.google.com/signin?token=private").unwrap();
+        let current = Url::parse("https://music.youtube.com/watch?v=2").unwrap();
+        assert_eq!(model.recovery_url(Some(&account), &policy).as_str(), HOME);
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Committed(1, Some(listening.clone())), &policy));
+        assert!(model.apply(&Event::Finished(1), &policy));
+        assert!(model.apply(&Event::Started(2), &policy));
+        assert!(model.apply(&Event::Committed(2, Some(account.clone())), &policy));
+        assert!(model.apply(&Event::Terminated, &policy));
+        assert!(!model.apply(&Event::Finished(2), &policy));
+        assert!(!model.apply(&Event::Started(3), &policy));
+        assert_eq!(model.phase(), Phase::Terminated);
+        assert_eq!(model.recovery_url(Some(&account), &policy), listening);
+        assert_eq!(model.recovery_url(Some(&current), &policy), current);
+
+        model.expect(4);
+        assert!(model.apply(&Event::Started(4), &policy));
+        assert!(model.apply(&Event::Finished(4), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+    }
+
+    #[test]
+    fn retry_prefers_the_failed_music_route_and_excludes_account_routes() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        let previous = Url::parse("https://music.youtube.com/watch?v=previous").unwrap();
+        let failed = Url::parse("https://music.youtube.com/watch?v=failed").unwrap();
+        let account = Url::parse("https://accounts.google.com/signin?token=private").unwrap();
+
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Committed(1, Some(previous.clone())), &policy));
+        assert!(model.apply(&Event::Finished(1), &policy));
+        assert!(model.apply(&Event::Started(2), &policy));
+        assert!(model.apply(
+            &Event::Failed(2, Failure::Offline, Some(failed.clone())),
+            &policy
+        ));
+        assert_eq!(model.recovery_url(Some(&previous), &policy), failed);
+
+        assert!(model.apply(&Event::Started(3), &policy));
+        assert_eq!(model.recovery_url(Some(&previous), &policy), previous);
+        assert!(model.apply(
+            &Event::Failed(3, Failure::Navigation, Some(account.clone())),
+            &policy
+        ));
+        assert_eq!(model.recovery_url(Some(&previous), &policy), previous);
+        assert_eq!(model.recovery_url(Some(&account), &policy), previous);
+    }
+
+    #[test]
+    fn cancelling_without_a_document_leaves_an_actionable_failure() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        model.expect(1);
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Failed(1, Failure::Cancelled, None), &policy));
+        assert_eq!(model.phase(), Phase::Failed(Failure::Navigation));
+        assert!(!model.apply(&Event::Finished(1), &policy));
+    }
+
+    #[test]
+    fn cancelling_with_a_previous_document_keeps_it_ready() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Committed(1, None), &policy));
+        assert!(model.apply(&Event::Finished(1), &policy));
+        model.retire();
+        model.expect(2);
+        assert_eq!(model.phase(), Phase::Ready);
+        assert!(model.apply(&Event::Failed(2, Failure::Cancelled, None), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+        assert!(model.apply(&Event::Started(3), &policy));
+        assert!(model.apply(&Event::Failed(3, Failure::Cancelled, None), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+        assert!(!model.apply(&Event::Finished(3), &policy));
+    }
+
+    #[cfg(feature = "fixture")]
+    #[test]
+    fn fixture_requires_loopback_and_only_allows_its_origin_in_the_main_frame() {
+        let url = |input| Url::parse(input).unwrap();
+        for target in [
+            "http://localhost:1234/",
+            "http://127.0.0.1/",
+            "http://127.0.0.1:80/",
+            "https://127.0.0.1:1234/",
+            "http://user@127.0.0.1:1234/",
+        ] {
+            assert!(Policy::fixture(url(target)).is_err(), "{target}");
+        }
+        let home = url("http://127.0.0.1:1234/");
+        let policy = Policy::fixture(home.clone()).unwrap();
+        let matching = "http://127.0.0.1:1234/other";
+        assert_eq!(policy.decide(matching, REDIRECT), Decision::Allow);
+        assert_eq!(policy.browser_url(Some(&url(matching))), url(matching));
+        assert_eq!(
+            policy.decide("http://127.0.0.1:2345/", CLICK),
+            Decision::Block
+        );
+        for target in [
+            "http://127.0.0.1:2345/",
+            HOME,
+            "https://accounts.google.com/",
+        ] {
+            assert_eq!(policy.decide(target, REDIRECT), Decision::Block, "{target}");
+            assert_eq!(policy.browser_url(Some(&url(target))), home);
+        }
+    }
+}

@@ -1,0 +1,37 @@
+# Architecture
+
+## Product boundary
+
+YouTube Music runs as the top-level official site at `https://music.youtube.com/` in one system WKWebView. The site owns Google sign-in, browse/search, library, queue, and playback. Rust owns the Mac window, native commands, WebView lifecycle, and recovery. The WebView stays alive during ordinary listening; the website data store outlives the app process.
+
+The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, user-agent override, or stream extraction. Opening the browser is a separate browsing session; signing in there does not sign in the app. If Google declines embedded sign-in, authenticated use remains a browser flow.
+
+## Daily listening
+
+Launch or reopen the window, sign in through the site if supported, then find, play, queue, and change music there. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. Keep the page in focus for typing and playback controls. Window minimization and reopening should retain the active page. Keep Reload and Open in Browser reachable from the shell even if the page does not respond. Surface loading and main-frame failure without replacing the website with a second browser UI.
+
+## WebKit integration
+
+**Decision: GPUI Kit and `gpui-webview` 0.12.0, GPUI Pre 0.3.15, Wry 0.57.3 and system WebKit.** The default GPUI backend gives the Kit a real AppKit parent view; the Kit supplies the child’s bounds during layout, and Wry exposes the underlying WKWebView for focus, navigation, and profile checks. Use pinned Rust 1.100.1: the GPUI Pre macros in these releases use `trim_prefix`, which failed to compile on Rust 1.98.1.
+
+Wry handles attachment and the website data store; a small public `WKNavigationDelegate` gives the shell frame-aware navigation policy and real main-frame failure and process exit callbacks. Wry’s generic page-load callback marks commit as “started” and cannot report a failed provisional navigation. See the [GPUI Kit WebView](https://docs.rs/crate/gpui-webview/0.12.0/source/src/lib.rs), the [Wry macOS backend](https://docs.rs/crate/wry/0.57.3/source/src/wkwebview/mod.rs) and Apple’s [navigation delegate](https://developer.apple.com/documentation/webkit/wknavigationdelegate).
+
+The adapter uses public WebKit APIs. The pinned Wry backend itself sets a private WKPreferences key for Picture in Picture; the bundle is for local use, and App Store compatibility has not been assessed.
+
+Anomaly’s [Rune (`0f1ef6a`)](https://github.com/anomalyco/rune/commit/0f1ef6ac35ff55374648a56e43db27f5ac0f7fed) ran its [locked `hello` example](https://github.com/anomalyco/rune/tree/0f1ef6ac35ff55374648a56e43db27f5ac0f7fed/examples/hello) headlessly and rendered a PNG on this ARM64 host. The [Kit WebView example](https://github.com/longbridge/gpui-kit/tree/v0.11.0/examples/webview) at the previous release built and linked. The project’s vertical slice exercises the chosen newer stack.
+
+| Concern | GPUI Kit | Rune |
+| --- | --- | --- |
+| Attachment and resize | `gpui-webview` constructs a Wry child and updates its logical frame in layout. Keep the page in a dedicated rectangle. | A [borrowed AppKit handle](https://github.com/anomalyco/rune/blob/0f1ef6ac35ff55374648a56e43db27f5ac0f7fed/crates/rune/src/window/handle.rs#L666-L673) is suitable for Wry. The app would feed layout bounds into it. |
+| Focus and lifetime | Kit returns focus to the parent on an outside click; AppKit responder and close/reopen behavior still need shell integration. A window root can retain the child. | The app would manage native focus handoff and child teardown around Rune’s window hooks. |
+| Packaging and maintenance | Same native ARM64 bundle and system WebKit. Pin the jointly versioned Kit and GPUI crates and their matching Wry release. | Same system WebKit if integrated with Wry. Downstream projects do not inherit Rune’s workspace Cargo patches; this adds dependency maintenance to the native integration. |
+
+The bundled vertical slice ran on an M5 Mac (macOS 27.2.1): the signed executable was ARM64, the attached child measured 1536 × 1096 logical points, WebKit reported commit and finish at the official Music URL, and the native script list was empty. The first attempted build on 1.98.1 failed at the GPUI macro; upgrading Rust fixed it without changing the framework. This establishes embedding and navigation, not audible playback or account authorization.
+
+**Compatibility result:** YouTube Music served its unsupported-browser page in the packaged app. That page returns HTTP 200 at the Music URL, so commit and finish alone previously passed incorrectly as a live smoke. The native adapter now recognizes the known document title, the shell points to Open in Browser, and the live smoke fails. The result blocks the original in-app listening acceptance criterion with stock WKWebView. Rune using the same Wry/WebKit backend would face the same service response.
+
+This is a shell for the official web service; it has no Google OAuth client. It follows the site’s main-frame first-party flow with the stock WebKit user agent, without initiating OAuth requests or modifying account pages. Google [can block sign-in from embedded browsers](https://support.google.com/accounts/answer/7675428); an authenticated packaged Mac run is a separate compatibility gate.
+
+## Media
+
+Check the actual bundle with physical media keys and macOS Now Playing, in the foreground and with the window minimized. WebKit and the site are responsible for any system media behavior observed in the baseline. A native mini-player, native metadata and playback commands are later candidates gated on repeatable measurements. No command is presented as supported merely because an API exists.

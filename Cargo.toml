@@ -1,0 +1,22 @@
+[package]
+name = "music-window"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[features]
+fixture = []
+
+[dependencies]
+async-channel = "2"
+block2 = "0.6"
+gpui-kit = { version = "=0.12.0", default-features = false, features = ["gpui-pre"] }
+gpui-webview = "=0.12.0"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSImage", "NSToolbar", "NSToolbarItem", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSError", "NSURLRequest", "NSUUID"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKUserContentController", "WKWebView", "WKWebsiteDataStore"] }
+url = "2"
+uuid = "1"
+wry = { version = "=0.57.3", default-features = false }
