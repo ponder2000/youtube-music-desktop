@@ -4,11 +4,11 @@
 
 YouTube Music runs as the top-level official site at `https://music.youtube.com/` in one system WKWebView. The site owns Google sign-in, browse/search, library, queue, and playback. Rust owns the Mac window, native commands, WebView lifecycle, and recovery. The WebView stays alive during ordinary listening; the website data store outlives the app process.
 
-The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, or stream extraction. The only identity change is the Safari product tokens described under the compatibility result. Authentication uses the default browser, which has a separate profile from the app.
+The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, or stream extraction. The only identity change is the Safari product tokens described under the compatibility result. For a signed-in session inside the app, Google must accept the site's first-party sign-in in the app's WebKit profile. The default browser has a separate profile.
 
 ## Daily listening
 
-Launch or reopen the window to browse, play, and queue music. Sign-in opens the default browser. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. It has a draggable rounded rim and a macOS window shadow. Navigation and window actions live in the menu bar, and ⌘, opens GPUI Settings for Open at Login and data controls. Loading/failure status is contextual, and a known browser rejection shows one native-shell fallback action.
+Launch or reopen the window to browse, play, and queue music. Use the in-app sign-in for account features if Google permits it. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. It has a draggable rounded rim and a macOS window shadow. Navigation and window actions live in the menu bar, and ⌘, opens GPUI Settings for Open at Login and data controls. Loading/failure status is contextual, and a known browser rejection shows one native-shell fallback action.
 
 ## WebKit integration
 
@@ -32,7 +32,7 @@ The bundled vertical slice ran on an M5 Mac (macOS 27.2.1): the signed executabl
 
 An independent stock WKWebView probe reproduced the HTTP 200 rejection twice. macOS WebKit logged that the main frame completed; the response itself was the rejection. The loopback fixture captured `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)` and an HTTP replay with that exact identity also received the rejection. A normal browser returned the real Music interface with Play controls; a clean headless Chrome run also received a rejection. These checks establish response selection, not Google’s private matching rule.
 
-This shell has no Google OAuth client. Apple [requires an associated relying-party domain](https://developer.apple.com/documentation/authenticationservices/supporting-passkeys) for passkeys in an embedded WebView. A site sign-in click opens the official Music sign-in entry in the default browser. A redirect or scripted sign-in offers an explicit button instead. The app never forwards the challenge or its parameters.
+This shell has no Google OAuth client. Apple [requires an associated relying-party domain](https://developer.apple.com/documentation/authenticationservices/supporting-passkeys) for passkeys in an embedded WebView. The app supports Google's first-party sign-in navigation and its observed YouTube return path, and suggests Google's **Try another way** option. Google can refuse an embedded browser. If it does, the default-browser fallback only opens a fresh sign-in; it never copies the challenge or the browser session into the app.
 
 ## Media
 

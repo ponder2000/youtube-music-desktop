@@ -423,7 +423,7 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn action_policy(
             &self,
-            view: &WKWebView,
+            _: &WKWebView,
             action: &WKNavigationAction,
             answer: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
@@ -453,13 +453,6 @@ define_class!(
                 _ => Decision::Block,
             };
             let webkit_policy = match decision {
-                Decision::BrowserSignIn => {
-                    let user_link = link
-                        && !self.has_provisional_navigation()
-                        && current_url(view).is_some_and(|url| self.ivars().policy.is_site(&url));
-                    self.send(Event::BrowserSignIn { user_link });
-                    WKNavigationActionPolicy::Cancel
-                }
                 _ if kind == NavigationKind::Popup => {
                     self.send(Event::PopupBlocked { user_link: link });
                     WKNavigationActionPolicy::Cancel
@@ -521,11 +514,6 @@ define_class!(
             } else {
                 Decision::Allow
             };
-            if decision == Decision::BrowserSignIn {
-                self.send(Event::BrowserSignIn { user_link: false });
-                answer.call((WKNavigationResponsePolicy::Cancel,));
-                return;
-            }
             let policy = if decision == Decision::Allow
                 && !attachment
                 && unsafe { navigation_response.canShowMIMEType() }

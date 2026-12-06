@@ -1,7 +1,8 @@
 use url::Url;
 
 pub const HOME: &str = "https://music.youtube.com/";
-pub const SIGN_IN: &str = "https://music.youtube.com/signin";
+pub const SIGN_IN: &str =
+    "https://music.youtube.com/signin?next=https%3A%2F%2Fmusic.youtube.com%2F";
 pub type NavigationId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +17,6 @@ pub enum Decision {
     Allow,
     Block,
     OpenExternal(Url),
-    BrowserSignIn,
 }
 
 #[derive(Clone)]
@@ -73,14 +73,6 @@ impl Policy {
         if kind == NavigationKind::Subframe {
             return Decision::Allow;
         }
-        if (self.is_site(&url) && matches!(url.path(), "/signin" | "/signin/"))
-            || (self.home.scheme() == "https"
-                && url.scheme() == "https"
-                && url.host_str() == Some("accounts.google.com")
-                && url.port().is_none())
-        {
-            return Decision::BrowserSignIn;
-        }
         if kind == NavigationKind::Popup {
             return Decision::Block;
         }
@@ -89,6 +81,21 @@ impl Policy {
         }
 
         let host = url.host_str().unwrap_or_default();
+        if host.trim_end_matches('.') == "www.youtube.com" && url.path() == "/signin" {
+            return if self.home.scheme() == "https"
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && host == "www.youtube.com"
+                && kind == (NavigationKind::MainFrame { user_link: false })
+                && url
+                    .query_pairs()
+                    .any(|(key, value)| key == "action_handle_signin" && value == "true")
+            {
+                Decision::Allow
+            } else {
+                Decision::Block
+            };
+        }
         let first_party = matches!(
             host.trim_end_matches('.'),
             "music.youtube.com"
@@ -150,7 +157,6 @@ pub enum Event {
     Terminated,
     Blocked,
     PopupBlocked { user_link: bool },
-    BrowserSignIn { user_link: bool },
     External(Url),
 }
 
@@ -282,7 +288,6 @@ impl Model {
             Event::ResponseStatus(_)
             | Event::Blocked
             | Event::PopupBlocked { .. }
-            | Event::BrowserSignIn { .. }
             | Event::External(_) => {}
             _ => return false,
         }
@@ -312,7 +317,9 @@ mod tests {
         let policy = Policy::production();
         for target in [
             HOME,
+            SIGN_IN,
             "https://music.youtube.com:443/watch?v=1",
+            "https://accounts.google.com/signin",
             "https://consent.youtube.com/",
             "https://consent.google.com/",
         ] {
@@ -342,7 +349,7 @@ mod tests {
     #[test]
     fn popups_are_cancelled_and_subframes_can_load_off_origin() {
         let policy = Policy::production();
-        for target in [HOME, "https://example.com/"] {
+        for target in [HOME, "https://accounts.google.com/", "https://example.com/"] {
             assert_eq!(
                 policy.decide(target, NavigationKind::Popup),
                 Decision::Block
@@ -359,24 +366,18 @@ mod tests {
     }
 
     #[test]
-    fn account_navigation_requests_a_clean_browser_sign_in() {
+    fn only_the_official_youtube_sign_in_continuation_is_allowed_as_a_redirect() {
         let policy = Policy::production();
-        for kind in [CLICK, REDIRECT, NavigationKind::Popup] {
-            for target in [
-                SIGN_IN,
-                "https://music.youtube.com/signin/?next=https://example.com/",
-                "https://accounts.google.com/v3/signin/challenge?token=private",
-            ] {
-                assert_eq!(policy.decide(target, kind), Decision::BrowserSignIn);
-            }
-            for target in [
-                "http://accounts.google.com/signin",
-                "https://accounts.google.com:444/signin",
-                "https://user@accounts.google.com/signin",
-                "https://accounts.google.com./signin",
-            ] {
-                assert_eq!(policy.decide(target, kind), Decision::Block);
-            }
+        let continuation = "https://www.youtube.com/signin?action_handle_signin=true&app=desktop";
+        assert_eq!(policy.decide(continuation, REDIRECT), Decision::Allow);
+        assert_eq!(policy.decide(continuation, CLICK), Decision::Block);
+        for target in [
+            "https://www.youtube.com/",
+            "https://www.youtube.com/signin",
+            "https://www.youtube.com:444/signin?action_handle_signin=true",
+            "https://www.youtube.com.evil.example/signin?action_handle_signin=true",
+        ] {
+            assert_eq!(policy.decide(target, REDIRECT), Decision::Block);
         }
     }
 

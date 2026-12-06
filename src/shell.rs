@@ -32,6 +32,7 @@ actions!(
         Forward,
         Reload,
         OpenInBrowser,
+        SignInHere,
         SignInInBrowser,
         FocusPage,
         OpenSettings,
@@ -231,7 +232,7 @@ impl Shell {
                         shell.report("webview scrollbar rule unavailable");
                     }
                     shell.attached = true;
-                    shell.navigate(true, cx);
+                    shell.navigate(Some(shell.launch.policy.home().clone()), cx);
                 }
             });
         })
@@ -302,7 +303,6 @@ impl Shell {
                 self.status = Some("External link.");
                 self.report("webview blocked");
             }
-            Event::BrowserSignIn { user_link } => self.offer_browser_sign_in(user_link, cx),
             Event::Blocked => {
                 self.external = None;
                 self.status = Some("Navigation blocked.");
@@ -322,6 +322,12 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
+                if url
+                    .as_ref()
+                    .is_some_and(|url| url.host_str() == Some("accounts.google.com"))
+                {
+                    self.status = Some("Passkey not working? Choose Try another way.");
+                }
                 self.committed = url
                     .as_ref()
                     .is_some_and(|url| self.launch.policy.is_site(url));
@@ -355,19 +361,17 @@ impl Shell {
                 }
             }
             Event::Failed(..) | Event::Terminated => {
-                if !self.is_offering_sign_in() || matches!(event, Event::Terminated) {
-                    self.status = None;
-                }
+                self.status = None;
                 self.report("webview fail");
             }
         }
         cx.notify();
     }
 
-    fn navigate(&mut self, home: bool, cx: &mut Context<Self>) {
+    fn navigate(&mut self, destination: Option<Url>, cx: &mut Context<Self>) {
         let Some(browser) = &self.browser else { return };
         let current = browser.current_url();
-        let can_reload = !home
+        let can_reload = destination.is_none()
             && current.is_some()
             && self.status.is_none()
             && !matches!(self.model.phase(), Phase::Failed(_) | Phase::Terminated);
@@ -377,10 +381,10 @@ impl Shell {
         self.fallback_reported = false;
         self.model.retire();
         browser.set_hidden(false);
-        let id = if can_reload {
+        let id = if let Some(url) = destination {
+            browser.load(&url)
+        } else if can_reload {
             browser.reload()
-        } else if home {
-            browser.load(self.launch.policy.home())
         } else {
             let url = self
                 .model
@@ -400,7 +404,7 @@ impl Shell {
             return;
         }
         if self.attached {
-            self.navigate(false, cx);
+            self.navigate(None, cx);
         } else if self.browser.is_none() {
             self.build(window, cx);
         }
@@ -501,26 +505,6 @@ impl Shell {
         self.open_url(self.launch.policy.browser_url(current.as_ref()), cx);
     }
 
-    fn offer_browser_sign_in(&mut self, open_now: bool, cx: &mut Context<Self>) {
-        let url = Url::parse(SIGN_IN).expect("valid YouTube Music sign-in URL");
-        self.external = Some(url.clone());
-        self.status = Some("Sign in to YouTube Music in your browser.");
-        if open_now && self.launch.mode == Mode::Normal {
-            self.open_url(url, cx);
-        }
-        self.report(if open_now {
-            "webview browser sign-in clicked"
-        } else {
-            "webview browser sign-in offered"
-        });
-    }
-
-    fn is_offering_sign_in(&self) -> bool {
-        self.external
-            .as_ref()
-            .is_some_and(|url| url.as_str() == SIGN_IN)
-    }
-
     fn open_pending_link(&mut self, cx: &mut Context<Self>) {
         if let Some(url) = self.external.clone() {
             self.open_url(url, cx);
@@ -543,11 +527,6 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.model.phase();
-        let external_label = if self.is_offering_sign_in() {
-            "Continue in Browser ↗"
-        } else {
-            "Open Link ↗"
-        };
         let status = self.status.unwrap_or(match phase {
             Phase::Loading | Phase::Ready => "",
             Phase::Failed(Failure::Offline) => "You’re offline.",
@@ -680,7 +659,7 @@ impl Render for Shell {
                         .tab_index(0)
                         .text_color(accent)
                         .cursor_pointer()
-                        .child(external_label)
+                        .child("Open Link ↗")
                         .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
                             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                 shell.open_pending_link(cx);
@@ -807,9 +786,12 @@ fn install_menus(
     on_window_action::<Forward>(cx, window, |shell, _, cx| shell.history(true, cx));
     on_window_action::<Reload>(cx, window, Shell::retry);
     on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
+    on_window_action::<SignInHere>(cx, window, |shell, _, cx| {
+        let url = Url::parse(SIGN_IN).expect("valid Music sign-in URL");
+        shell.navigate(Some(url), cx);
+    });
     on_window_action::<SignInInBrowser>(cx, window, |shell, _, cx| {
-        shell.offer_browser_sign_in(true, cx);
-        cx.notify();
+        shell.open_url(Url::parse(SIGN_IN).expect("valid Music sign-in URL"), cx);
     });
     on_window_action::<FocusPage>(cx, window, |shell, _, _| {
         if let Some(browser) = &shell.browser {
@@ -881,6 +863,7 @@ fn install_menus(
             MenuItem::action("Forward", Forward),
             MenuItem::action("Reload or Retry", Reload),
             MenuItem::action("Open in Browser", OpenInBrowser),
+            MenuItem::action("Sign In to This App…", SignInHere),
             MenuItem::action("Sign In in Default Browser…", SignInInBrowser),
             MenuItem::action("Focus Page", FocusPage),
             MenuItem::action("Toggle Full Screen", ToggleFullscreen),

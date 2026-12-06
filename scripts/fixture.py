@@ -82,8 +82,10 @@ class Handler(BaseHTTPRequestHandler):
                 '<title>Sign-in fixture</title><a style="position:fixed;inset:0" '
                 'href="/signin?state=fixture">Sign in</a>'
             )
-        elif self.path == "/signin-redirect":
-            self.redirect("/signin?state=fixture")
+        elif self.path == "/signin?state=fixture":
+            self.redirect("/signin-complete")
+        elif self.path == "/signin-complete":
+            self.document("<title>Signed-in fixture</title>", self.server.seed)
         elif self.path in ("/unsupported", "/unsupported-period"):
             title = (
                 "Your browser is deprecated. Please upgrade."
@@ -454,16 +456,15 @@ def check_scrollbars_and_cache(http):
         raise RuntimeError("Fresh cacheable resource was not reused")
 
 
-def check_browser_sign_in(http):
-    with launch(http.origin + "/signin-link", uuid4()) as app:
+def check_in_app_sign_in(http):
+    profile = uuid4()
+    with launch(http.origin + "/signin-link", profile) as app:
         app.loaded()
-        app.expect("browser sign-in clicked", app.send("media click"))
+        app.loaded(app.send("media click"))
+        request(http, "/signin?state=fixture")
+        request(http, "/signin-complete")
         app.quit()
-    with launch(http.origin + "/signin-redirect", uuid4()) as app:
-        app.expect("browser sign-in offered")
-        app.quit()
-    if any(path.startswith("/signin?") for path, _ in http.trace.since(0)):
-        raise RuntimeError("A sign-in navigation reached the embedded destination")
+    check_relaunch(http, profile, http.seed)
 
 
 def check_loading_glass(http):
@@ -510,10 +511,10 @@ def main():
     with server() as http:
         check_scrollbars_and_cache(http)
     with server() as http:
-        check_browser_sign_in(http)
+        check_in_app_sign_in(http)
     with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, browser sign-in handoff, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
+    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
 
 
 if __name__ == "__main__":
