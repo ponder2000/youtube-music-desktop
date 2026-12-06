@@ -3,15 +3,17 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDisplayName</key>
-    <string>Music Window</string>
+    <string>Youtube Music</string>
     <key>CFBundleName</key>
-    <string>Music Window</string>
+    <string>Youtube Music</string>
     <key>CFBundleExecutable</key>
     <string>music-window</string>
     <key>CFBundleIdentifier</key>
     <string>local.musicwindow.desktop</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>CFBundleIconFile</key>
+    <string>MusicWindow.icns</string>
     <key>CFBundleShortVersionString</key>
     <string>0.1.0</string>
     <key>CFBundleVersion</key>

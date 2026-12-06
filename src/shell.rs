@@ -2,27 +2,26 @@ extern crate gpui_kit as gpui;
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
-use block2::RcBlock;
 use gpui::{
     App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, Menu, MenuItem,
-    OsAction, ParentElement, Render, Role, StatefulInteractiveElement, Styled, Task, Window,
-    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, actions, div, px, rgb, size,
+    MouseButton, OsAction, ParentElement, Render, Role, StatefulInteractiveElement, Styled, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowOptions,
+    actions, div, px, rgb, size,
 };
-use objc2::{MainThreadOnly, rc::Retained};
-use objc2_app_kit::{
-    NSAlert, NSAlertSecondButtonReturn, NSAlertThirdButtonReturn, NSView, NSWindow, NSWorkspace,
-};
-use objc2_foundation::{NSString, NSURL, ns_string};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSView, NSWindow, NSWindowButton, NSWindowStyleMask, NSWorkspace};
+use objc2_foundation::{NSString, NSURL};
 use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
     model::{BrowserEvent, Event, Failure, Model, Phase, Policy},
-    toolbar::{Command, ToolbarDelegate},
     webview::Browser,
 };
 
-const MUSIC_WINDOW: &str = "Music Window";
+const APP_NAME: &str = "Youtube Music";
+mod glass;
+mod settings;
 const PRODUCTION_PROFILE: [u8; 16] =
     *uuid::uuid!("4e8f2a75-be97-4818-a03d-720577a70ca6").as_bytes();
 
@@ -33,11 +32,13 @@ actions!(
         Forward,
         Reload,
         OpenInBrowser,
+        SignInInBrowser,
         FocusPage,
-        WebsiteData,
+        OpenSettings,
         ShowWindow,
         CloseWindow,
         Minimize,
+        ToggleFullscreen,
         HideApp,
         Quit,
         Cut,
@@ -123,15 +124,15 @@ struct Shell {
     launch: Launch,
     model: Model,
     browser: Option<Browser>,
-    toolbar_delegate: Option<Retained<ToolbarDelegate>>,
     events: Option<Task<()>>,
     status: Option<&'static str>,
     external: Option<Url>,
     attached: bool,
     committed: bool,
     fallback_reported: bool,
-    data_sheet_open: bool,
     removing_data: bool,
+    data_status: Option<&'static str>,
+    loader: Option<glass::GlassLoader>,
 }
 
 impl Shell {
@@ -140,36 +141,16 @@ impl Shell {
             launch,
             model: Model::new(),
             browser: None,
-            toolbar_delegate: None,
             events: None,
             status: None,
             external: None,
             attached: false,
             committed: false,
             fallback_reported: false,
-            data_sheet_open: false,
             removing_data: false,
+            data_status: None,
+            loader: None,
         };
-        if let Some(native) = native_window(window) {
-            let (sender, receiver) = async_channel::unbounded();
-            shell.toolbar_delegate = Some(ToolbarDelegate::install(&native, sender));
-            cx.spawn_in(window, async move |shell, cx| {
-                while let Ok(command) = receiver.recv().await {
-                    let result = cx.update(|window, cx| {
-                        shell.update(cx, |shell, cx| match command {
-                            Command::Back => shell.history(false, cx),
-                            Command::Forward => shell.history(true, cx),
-                            Command::Reload => shell.retry(window, cx),
-                            Command::WebsiteData => shell.website_data(window, cx),
-                        })
-                    });
-                    if !matches!(result, Ok(Ok(()))) {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
         shell.build(window, cx);
         shell
     }
@@ -197,9 +178,6 @@ impl Shell {
             cx.notify();
             return;
         };
-        if let Some(toolbar) = &self.toolbar_delegate {
-            toolbar.set_history_source(browser.history_source());
-        }
         self.browser = Some(browser);
         self.events = Some(cx.spawn_in(window, async move |shell, cx| {
             while let Ok(event) = receiver.recv().await {
@@ -231,16 +209,33 @@ impl Shell {
             return;
         };
         browser.focus();
-        self.attached = true;
         if browser
             .native_window()
             .as_deref()
-            .is_some_and(crate::toolbar::is_visible)
+            .is_some_and(has_custom_frame)
         {
-            self.report("native toolbar attached");
+            self.report("native custom frame attached");
         }
         self.report("webview attached");
-        self.navigate(true, cx);
+        let view = browser.entity().entity_id();
+        let appearance = browser.hide_scrollbars(&self.launch.policy);
+        cx.spawn(async move |shell, cx| {
+            let installed = appearance.recv().await.unwrap_or(false);
+            let _ = shell.update(cx, |shell, cx| {
+                if shell
+                    .browser
+                    .as_ref()
+                    .is_some_and(|browser| browser.entity().entity_id() == view)
+                {
+                    if !installed {
+                        shell.report("webview scrollbar rule unavailable");
+                    }
+                    shell.attached = true;
+                    shell.navigate(true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn fail(&mut self, message: &'static str) {
@@ -286,6 +281,15 @@ impl Shell {
             return;
         };
         let changed = self.model.apply(&event, &self.launch.policy);
+        if changed
+            && matches!(
+                event,
+                Event::Committed(..) | Event::Finished(_) | Event::Terminated
+            )
+            && let Some(browser) = &self.browser
+        {
+            browser.set_document_visible(self.model.has_document());
+        }
         match event {
             Event::ResponseStatus(status) => {
                 if self.launch.mode != Mode::Normal {
@@ -399,48 +403,19 @@ impl Shell {
         }
     }
 
-    fn website_data(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data_sheet_open || self.removing_data || self.launch.profile.is_none() {
-            return;
-        }
-        let Some(native) = native_window(window) else {
-            return;
-        };
-        let report = self.launch.mode != Mode::Normal;
-        self.data_sheet_open = true;
-        cx.spawn_in(window, async move |shell, cx| {
-            let choice = data_alert(&native, false, report).await;
-            let delete = choice == NSAlertThirdButtonReturn
-                && data_alert(&native, true, report).await == NSAlertSecondButtonReturn;
-            let _ = cx.update(|window, cx| {
-                shell.update(cx, |shell, cx| {
-                    shell.data_sheet_open = false;
-                    if delete {
-                        shell.delete_all_data(window, cx);
-                    } else if choice == NSAlertSecondButtonReturn {
-                        shell.clear_cache(window, cx);
-                    } else {
-                        shell.report("native data sheet dismissed");
-                    }
-                })
-            });
-        })
-        .detach();
-    }
-
     fn clear_cache(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(browser) = self.browser.as_ref().filter(|_| !self.removing_data) else {
             return;
         };
         let complete = browser.clear_cache();
         self.removing_data = true;
-        self.status = Some("Clearing cache…");
+        self.data_status = Some("Clearing cache…");
         cx.notify();
         cx.spawn_in(window, async move |shell, cx| {
             let cleared = complete.recv().await.is_ok();
             let _ = shell.update(cx, |shell, cx| {
                 shell.removing_data = false;
-                shell.status = Some(if cleared {
+                shell.data_status = Some(if cleared {
                     "Cache cleared."
                 } else {
                     "Couldn’t clear the cache."
@@ -450,15 +425,6 @@ impl Shell {
                 }
                 cx.notify();
             });
-            if cleared {
-                cx.background_executor().timer(Duration::from_secs(3)).await;
-                let _ = shell.update(cx, |shell, cx| {
-                    if shell.status == Some("Cache cleared.") {
-                        shell.status = None;
-                        cx.notify();
-                    }
-                });
-            }
         })
         .detach();
     }
@@ -468,12 +434,18 @@ impl Shell {
             return;
         };
         self.removing_data = true;
+        self.data_status = Some("Deleting website data…");
         self.status = Some("Deleting website data…");
         self.events = None;
         self.browser = None;
         self.attached = false;
         self.model = Model::new();
         self.external = None;
+        if native_window(window)
+            .is_some_and(|native| !native.isVisible() || native.isMiniaturized())
+        {
+            show_window(window, cx);
+        }
         cx.notify();
         // Render without the old WebView before asking WebKit to release its persistent store.
         cx.on_next_frame(window, move |_, window, cx| {
@@ -484,9 +456,12 @@ impl Shell {
                         shell.update(cx, |shell, cx| {
                             shell.removing_data = false;
                             if deleted {
+                                shell.data_status = Some("All website data deleted.");
                                 shell.report("webview website data deleted");
                                 shell.build(window, cx);
                             } else {
+                                shell.data_status =
+                                    Some("Couldn’t delete website data. Try again.");
                                 shell.status = Some(
                                     "Couldn’t delete website data. Use Website Data to retry.",
                                 );
@@ -538,19 +513,9 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let dark = matches!(
-            window.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        );
-        let (bg, fg) = if dark {
-            (0x1e1e1e, 0xf0f0f0)
-        } else {
-            (0xf9f9f9, 0x1f1f1f)
-        };
         let phase = self.model.phase();
         let status = self.status.unwrap_or(match phase {
-            Phase::Loading => "Loading…",
-            Phase::Ready => "",
+            Phase::Loading | Phase::Ready => "",
             Phase::Failed(Failure::Offline) => "You’re offline.",
             Phase::Failed(Failure::UnsupportedBrowser) => {
                 "YouTube Music blocks this WebView. Use Open in Browser."
@@ -558,13 +523,39 @@ impl Render for Shell {
             Phase::Failed(_) => "Page couldn’t load.",
             Phase::Terminated => "The web process stopped.",
         });
-        let accent = rgb(if dark { 0x78b4ff } else { 0x0056b3 });
+        let resetting = self.removing_data && self.browser.is_none();
+        let progress = if resetting {
+            self.data_status
+        } else if phase == Phase::Loading && status.is_empty() {
+            Some("Loading YouTube Music…")
+        } else {
+            None
+        };
+        glass::GlassLoader::sync(&mut self.loader, progress, window, true);
+        let centered = resetting || !self.model.has_document();
+        let accent = rgb(0xa4aaff);
         let root = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(bg))
-            .text_color(rgb(fg));
+            .rounded(px(20.))
+            .border_1()
+            .border_color(rgb(0x454651))
+            .bg(rgb(0x171820))
+            .text_color(rgb(0xf0f0f4))
+            .p(px(5.))
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                let rim = px(6.);
+                let size = window.viewport_size();
+                let point = event.position;
+                if point.x < rim
+                    || point.x >= size.width - rim
+                    || point.y < rim
+                    || point.y >= size.height - rim
+                {
+                    window.start_window_move();
+                }
+            });
         if phase == Phase::Failed(Failure::UnsupportedBrowser) {
             if self.launch.mode != Mode::Normal && !self.fallback_reported {
                 self.fallback_reported = true;
@@ -579,39 +570,70 @@ impl Render for Shell {
                     }
                 });
             }
-            return root.items_center().justify_center().px_8().child(
+            return root.child(
                 div()
-                    .max_w(px(390.0))
+                    .flex_1()
                     .flex()
-                    .flex_col()
                     .items_center()
-                    .gap_3()
-                    .text_center()
-                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).child("Listen in your browser"))
-                    .child(div().text_sm().child(self.status.unwrap_or(
-                        "YouTube Music doesn’t support this embedded WebView. Open the site in your browser to sign in and play music."
-                    )))
-                    .child(div()
-                        .id("browser-fallback")
-                        .role(Role::Button)
-                        .aria_label("Open YouTube Music in Browser")
-                        .focusable()
-                        .tab_index(0)
-                        .text_color(accent)
-                        .cursor_pointer()
-                        .hover(|style| style.underline())
-                        .child("Open in Browser ↗")
-                        .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                shell.open_in_browser(cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .on_click(cx.listener(|shell, _, _, cx| shell.open_in_browser(cx)))),
+                    .justify_center()
+                    .px_8()
+                    .child(
+                        glass::panel(true)
+                            .max_w(px(390.0))
+                            .p_6()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_3()
+                            .text_center()
+                            .child(
+                                div()
+                                    .text_xl()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Listen in your browser"),
+                            )
+                            .child(
+                                div().text_sm().child(
+                                    self.status
+                                        .unwrap_or("YouTube Music doesn’t support this window."),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("browser-fallback")
+                                    .role(Role::Button)
+                                    .aria_label("Open YouTube Music in Browser")
+                                    .focusable()
+                                    .tab_index(0)
+                                    .rounded_full()
+                                    .bg(gpui::rgba(0xffffff12))
+                                    .px_3()
+                                    .py_2()
+                                    .text_color(accent)
+                                    .cursor_pointer()
+                                    .hover(|style| style.underline())
+                                    .child("Open in Browser ↗")
+                                    .on_key_down(cx.listener(
+                                        |shell, event: &gpui::KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                shell.open_in_browser(cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(
+                                        cx.listener(|shell, _, _, cx| shell.open_in_browser(cx)),
+                                    ),
+                            ),
+                    ),
             );
         }
-        root.children((!status.is_empty()).then(|| {
-            div()
+        root.children((!status.is_empty() && !resetting).then(|| {
+            glass::panel(true)
+                .my_1()
                 .px_3()
                 .py_1()
                 .text_sm()
@@ -632,53 +654,46 @@ impl Render for Shell {
         }))
         .child(
             div()
+                .relative()
                 .flex_1()
                 .min_h(px(0.0))
-                .px_2()
-                .pb_2()
-                .children(self.browser.as_ref().map(Browser::entity)),
+                .children(self.browser.as_ref().map(Browser::entity))
+                .children(self.loader.as_ref().map(|loader| {
+                    let overlay = div().absolute().flex().items_center().justify_center();
+                    let overlay = if centered {
+                        overlay.inset_0()
+                    } else {
+                        overlay.top_4().right_4()
+                    };
+                    overlay.child(loader.element())
+                })),
         )
     }
 }
 
-async fn data_alert(window: &NSWindow, confirm: bool, report: bool) -> isize {
-    let alert = NSAlert::new(window.mtm());
-    if confirm {
-        alert.setMessageText(ns_string!("Delete all website data?"));
-        alert.setInformativeText(ns_string!("This signs you out of Music Window and removes its local website data and history. Your Google account and online library are unaffected."));
-        alert.addButtonWithTitle(ns_string!("Cancel"));
-        alert
-            .addButtonWithTitle(ns_string!("Delete All Data"))
-            .setHasDestructiveAction(true);
-    } else {
-        alert.setMessageText(ns_string!("Website Data"));
-        alert.setInformativeText(ns_string!("Clear Cache removes temporary website files and keeps cookies and local storage. Delete All Data resets the local browser profile."));
-        alert.addButtonWithTitle(ns_string!("Done"));
-        alert.addButtonWithTitle(ns_string!("Clear Cache"));
-        alert.addButtonWithTitle(ns_string!("Delete All Data…"));
-    }
-    let (send, receive) = async_channel::bounded(1);
-    let done = RcBlock::new(move |response| {
-        let _ = send.try_send(response);
-    });
-    alert.beginSheetModalForWindow_completionHandler(window, Some(&done));
-    if report {
-        println!(
-            "native data sheet {}",
-            if confirm { "confirm" } else { "open" }
-        );
-    }
-    receive.recv().await.unwrap_or_default()
+fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+    native_view(window)?.window()
 }
 
-fn native_window(window: &Window) -> Option<Retained<NSWindow>> {
+fn native_view(window: &Window) -> Option<&NSView> {
     let handle = <Window as HasWindowHandle>::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return None;
     };
     // The live GPUI Window borrows its AppKit content view through this handle.
-    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    view.window()
+    Some(unsafe { handle.ns_view.cast::<NSView>().as_ref() })
+}
+
+fn has_custom_frame(window: &NSWindow) -> bool {
+    !window.isOpaque()
+        && window.hasShadow()
+        && window
+            .styleMask()
+            .contains(NSWindowStyleMask::FullSizeContentView)
+        && window.toolbar().is_none()
+        && window
+            .standardWindowButton(NSWindowButton::CloseButton)
+            .is_some_and(|button| button.isHiddenOrHasHiddenAncestor())
 }
 
 fn restore(native: &NSWindow) {
@@ -708,25 +723,81 @@ fn on_window_action<A: gpui::Action>(
     });
 }
 
-fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
+fn install_menus(
+    window: WindowHandle<Shell>,
+    cx: &mut App,
+) -> Rc<Cell<Option<WindowHandle<settings::Settings>>>> {
+    let settings_window = Rc::new(Cell::<Option<WindowHandle<settings::Settings>>>::new(None));
+    let open_settings = settings_window.clone();
+    cx.on_action(move |_: &OpenSettings, cx| {
+        let open_settings = open_settings.clone();
+        cx.defer(move |cx| {
+            if let Some(settings) = open_settings.get()
+                && settings
+                    .update(cx, |_, window, cx| {
+                        if let Some(native) = native_window(window) {
+                            window.spawn(cx, async move |_| restore(&native)).detach();
+                        }
+                    })
+                    .is_ok()
+            {
+                return;
+            }
+            let report = window
+                .read(cx)
+                .is_ok_and(|shell| shell.launch.mode != Mode::Normal);
+            let opened = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::centered(None, size(px(480.), px(370.)), cx)),
+                    window_background: WindowBackgroundAppearance::Blurred,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    ..WindowOptions::default()
+                },
+                |settings, cx| {
+                    settings.set_window_title("Youtube Music Settings");
+                    cx.new(|cx| settings::Settings::new(window, settings, cx))
+                },
+            );
+            if report && opened.is_ok() {
+                println!("native settings opened");
+            }
+            open_settings.set(opened.ok());
+        });
+    });
     on_window_action::<Back>(cx, window, |shell, _, cx| shell.history(false, cx));
     on_window_action::<Forward>(cx, window, |shell, _, cx| shell.history(true, cx));
     on_window_action::<Reload>(cx, window, Shell::retry);
-    on_window_action::<WebsiteData>(cx, window, Shell::website_data);
     on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
+    on_window_action::<SignInInBrowser>(cx, window, |shell, _, cx| {
+        let url = Url::parse("https://music.youtube.com/signin").expect("valid YouTube Music URL");
+        shell.open_url(url, cx);
+    });
     on_window_action::<FocusPage>(cx, window, |shell, _, _| {
         if let Some(browser) = &shell.browser {
             browser.focus();
         }
     });
     on_window_action::<ShowWindow>(cx, window, |_, window, cx| show_window(window, cx));
-    on_window_action::<CloseWindow>(cx, window, |_, window, cx| {
-        if let Some(native) = native_window(window) {
-            // Call through AppKit so the red button, Cmd-W and fixture use the same veto.
-            window
-                .spawn(cx, async move |_| native.performClose(None))
-                .detach();
-        }
+    let close_settings = settings_window.clone();
+    cx.on_action(move |_: &CloseWindow, cx| {
+        let settings = close_settings.get();
+        let active = cx.active_window();
+        cx.defer(move |cx| {
+            if let Some(settings) = settings
+                && Some(settings.into()) == active
+            {
+                let _ = settings.update(cx, |_, window, _| window.remove_window());
+            } else {
+                let _ = window.update(cx, |_, window, cx| {
+                    if let Some(native) = native_window(window) {
+                        window
+                            .spawn(cx, async move |_| native.performClose(None))
+                            .detach();
+                    }
+                });
+            }
+        });
     });
     on_window_action::<Minimize>(cx, window, |_, window, cx| {
         if let Some(native) = native_window(window) {
@@ -735,16 +806,19 @@ fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
                 .detach();
         }
     });
+    on_window_action::<ToggleFullscreen>(cx, window, |_, window, _| window.toggle_fullscreen());
     cx.on_action(|_: &HideApp, cx| cx.hide());
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.bind_keys([
         KeyBinding::new("cmd-[", Back, None),
         KeyBinding::new("cmd-]", Forward, None),
         KeyBinding::new("cmd-r", Reload, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-o", OpenInBrowser, None),
         KeyBinding::new("cmd-shift-l", FocusPage, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("ctrl-cmd-f", ToggleFullscreen, None),
         KeyBinding::new("cmd-h", HideApp, None),
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-x", Cut, None),
@@ -753,9 +827,10 @@ fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
         KeyBinding::new("cmd-a", SelectAll, None),
     ]);
     cx.set_menus([
-        Menu::new(MUSIC_WINDOW).items([
-            MenuItem::action("Hide Music Window", HideApp),
-            MenuItem::action("Quit Music Window", Quit),
+        Menu::new(APP_NAME).items([
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Hide Youtube Music", HideApp),
+            MenuItem::action("Quit Youtube Music", Quit),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Cut", Cut, OsAction::Cut),
@@ -768,19 +843,25 @@ fn install_menus(window: WindowHandle<Shell>, cx: &mut App) {
             MenuItem::action("Forward", Forward),
             MenuItem::action("Reload or Retry", Reload),
             MenuItem::action("Open in Browser", OpenInBrowser),
+            MenuItem::action("Sign In in Default Browser…", SignInInBrowser),
             MenuItem::action("Focus Page", FocusPage),
-            MenuItem::action("Website Data…", WebsiteData),
+            MenuItem::action("Toggle Full Screen", ToggleFullscreen),
         ]),
         Menu::new("Window").items([
-            MenuItem::action("Show Music Window", ShowWindow),
+            MenuItem::action("Show Youtube Music", ShowWindow),
             MenuItem::action("Minimize", Minimize),
             MenuItem::action("Close", CloseWindow),
         ]),
     ]);
+    settings_window
 }
 
 #[cfg(feature = "fixture")]
-fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
+fn fixture_commands(
+    window: WindowHandle<Shell>,
+    settings_window: Rc<Cell<Option<WindowHandle<settings::Settings>>>>,
+    cx: &mut App,
+) {
     use std::io::BufRead as _;
 
     // shortcut: one delayed AppKit state check for fixture animations; use native notifications if needed.
@@ -800,14 +881,6 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
             Some((native_window(window)?, browser.entity().entity_id()))
         };
         while let Ok(line) = receiver.recv().await {
-            if let Some(label) = line.trim().strip_prefix("toolbar ") {
-                if let Ok(Some(native)) = window.update(cx, |_, window, _| native_window(window))
-                    && crate::toolbar::perform_item(&native, label) == Some(true)
-                {
-                    println!("native toolbar action {label}");
-                }
-                continue;
-            }
             match line.trim() {
                 "reload" => {
                     cx.update(|cx| cx.dispatch_action(&Reload));
@@ -815,15 +888,46 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
                 "back" => {
                     cx.update(|cx| cx.dispatch_action(&Back));
                 }
-                "sheet done" | "sheet clear" | "sheet delete" => {
-                    if let Ok(Some(native)) =
-                        window.update(cx, |_, window, _| native_window(window))
+                "loader" => {
+                    let _ = window.update(cx, |_, window, cx| {
+                        cx.on_next_frame(window, |_, window, cx| {
+                            cx.on_next_frame(window, |shell, _, _| {
+                                let visible = shell
+                                    .loader
+                                    .as_ref()
+                                    .is_some_and(glass::GlassLoader::is_attached);
+                                shell.report(if visible {
+                                    "native loader visible"
+                                } else {
+                                    "native loader hidden"
+                                });
+                            });
+                        });
+                    });
+                }
+                "settings" => {
+                    cx.update(|cx| cx.dispatch_action(&OpenSettings));
+                }
+                "clear cache" | "delete data" => {
+                    if let Some(settings) = settings_window.get() {
+                        let action = if line.trim() == "clear cache" {
+                            settings::Settings::clear_cache
+                        } else {
+                            settings::Settings::confirm_delete
+                        };
+                        let _ = settings.update(cx, action);
+                    }
+                }
+                "sheet cancel" | "sheet confirm" => {
+                    if let Some(settings) = settings_window.get()
+                        && let Ok(Some(native)) =
+                            settings.update(cx, |_, window, _| native_window(window))
                         && let Some(sheet) = native.attachedSheet()
                     {
-                        let response = match line.trim() {
-                            "sheet clear" => NSAlertSecondButtonReturn,
-                            "sheet delete" => NSAlertThirdButtonReturn,
-                            _ => objc2_app_kit::NSAlertFirstButtonReturn,
+                        let response = if line.trim() == "sheet confirm" {
+                            objc2_app_kit::NSAlertSecondButtonReturn
+                        } else {
+                            objc2_app_kit::NSAlertFirstButtonReturn
                         };
                         native.endSheet_returnCode(&sheet, response);
                     }
@@ -903,7 +1007,7 @@ fn fixture_commands(window: WindowHandle<Shell>, cx: &mut App) {
 #[cfg(feature = "fixture")]
 fn fixture_media_event(window: &NSWindow, space: bool) {
     use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
-    use objc2_foundation::NSPoint;
+    use objc2_foundation::{NSPoint, ns_string};
 
     let bounds = window.contentView().expect("fixture content view").bounds();
     let center = NSPoint::new(bounds.size.width / 2., bounds.size.height / 2.);
@@ -955,10 +1059,20 @@ pub fn run() {
                     cx,
                 )),
                 window_min_size: Some(size(px(700.0), px(480.0))),
+                titlebar: Some(TitlebarOptions {
+                    appears_transparent: true,
+                    ..TitlebarOptions::default()
+                }),
+                window_background: WindowBackgroundAppearance::Transparent,
+                app_owns_titlebar_drag: true,
                 ..WindowOptions::default()
             },
             |window, cx| {
-                window.set_window_title(MUSIC_WINDOW);
+                window.set_window_title(APP_NAME);
+                window.set_native_titlebar_visibility(false);
+                if let Some(native) = native_window(window) {
+                    native.setHasShadow(true);
+                }
                 window.on_window_should_close(cx, |window, _| {
                     if let Some(native) = native_window(window) {
                         native.orderOut(None);
@@ -968,7 +1082,7 @@ pub fn run() {
                 cx.new(|cx| Shell::new(launch, window, cx))
             },
         ) else {
-            eprintln!("Couldn’t open Music Window.");
+            eprintln!("Couldn’t open {APP_NAME}.");
             if mode == Mode::Smoke {
                 std::process::exit(1);
             }
@@ -976,10 +1090,10 @@ pub fn run() {
             return;
         };
         window.set(Some(handle));
-        install_menus(handle, cx);
+        let _settings_window = install_menus(handle, cx);
         #[cfg(feature = "fixture")]
         if mode == Mode::Fixture {
-            fixture_commands(handle, cx);
+            fixture_commands(handle, _settings_window, cx);
         }
         if mode == Mode::Smoke {
             let timer = cx.background_executor().timer(Duration::from_secs(45));

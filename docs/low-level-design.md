@@ -5,7 +5,6 @@
 | File | Responsibility |
 | --- | --- |
 | `src/main.rs`, `src/shell.rs` | App startup, GPUI window and command routing, status/fallback, close and reopen. |
-| `src/toolbar.rs` | Real AppKit title-bar toolbar, with native history validation and a command channel to GPUI. |
 | `src/webview.rs` | Child view construction, retained WebKit delegate, main-frame callbacks and history/reload. |
 | `src/model.rs` | URL decisions, navigation identity and pure recovery transitions; inline unit tests. |
 | `scripts/`, `packaging/` | Build the actual bundle and exercise the native adapter with a loopback fixture. |
@@ -22,7 +21,7 @@ The model takes `Event` values (`Started`, `Committed`, `Finished`, `Failed`, `T
 
 One AppKit/GPUI window owns the GPUI root, and the root owns one child WebView on the main thread. Ordinary close hides the window and vetoes destruction. Dock reopen or the Window menu orders that same window forward (deminiaturizing if needed). Minimizing and app hide use normal AppKit behavior. Quit destroys the window and WebView; next launch starts at Music Home with the same persistent store. No recovery action clears website data. The site’s account menu is the ordinary way to sign out.
 
-The native WebView is inset below the unified AppKit toolbar and clipped to rounded corners by its own layer. The toolbar and Website Data sheets use the system appearance (Liquid Glass on macOS 26+ when built with the corresponding SDK). Loading/errors stay outside the WebView rectangle.
+AppKit retains a resizable window with standard lifecycle and a native shadow. The title bar is hidden, and the transparent window lets GPUI paint a rounded frame with an equally thin draggable rim on every side. The WebView is inset from the edge and clipped by its own rounded layer. GPUI positions the click-through AppKit loading capsule over the WebView without changing the page layout: centered before the first commit and in the corner during later loads. It uses `NSGlassEffectView` when the class is available and `NSVisualEffectView` otherwise. Settings reuses the capsule for Website Data operations and keeps its AppKit profile deletion confirmation. A CSS-only WebKit content rule hides scrollbars on the Music top-level document without injecting scripts or changing scrolling.
 
 Use a fixed named `WKWebsiteDataStore` UUID and stable bundle ID, with macOS 14 as the minimum for the named-store API. Test runs use a separate profile. Keep the view attached even while the window is hidden. Any recreation uses the same profile and a fresh event receiver so old-view callbacks cannot change the replacement.
 

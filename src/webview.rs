@@ -13,7 +13,7 @@ use objc2::{
     runtime::{NSObject, ProtocolObject},
     sel,
 };
-use objc2_app_kit::NSWindow;
+use objc2_app_kit::{NSColor, NSWindow};
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSDate, NSError, NSHTTPURLResponse, NSObjectProtocol, NSSet,
     NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain,
@@ -21,11 +21,11 @@ use objc2_foundation::{
     NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
-    WKNavigation, WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate,
-    WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType, WKWebView,
-    WKWebViewConfiguration, WKWebsiteDataStore, WKWebsiteDataTypeDiskCache,
-    WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache,
-    WKWebsiteDataTypeOfflineWebApplicationCache,
+    WKContentRuleList, WKContentRuleListStore, WKNavigation, WKNavigationAction,
+    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
+    WKNavigationResponsePolicy, WKNavigationType, WKWebView, WKWebViewConfiguration,
+    WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache,
+    WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 use url::Url;
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtMacOS};
@@ -111,9 +111,15 @@ impl Browser {
         let view =
             WebView::build(builder, window, cx).map_err(|_| "Could not attach the WebKit view")?;
         let native = view.raw().webview().into_super();
+        native.setAlphaValue(0.);
+        unsafe {
+            native.setUnderPageBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                0.09, 0.094, 0.125, 1.,
+            )));
+        }
         native.setWantsLayer(true);
         if let Some(layer) = native.layer() {
-            layer.setCornerRadius(12.);
+            layer.setCornerRadius(15.);
             layer.setMasksToBounds(true);
         }
         unsafe {
@@ -172,6 +178,39 @@ impl Browser {
                     &NSDate::distantPast(),
                     &done,
                 );
+        }
+        receive
+    }
+
+    pub fn hide_scrollbars(&self, policy: &Policy) -> async_channel::Receiver<bool> {
+        let (send, receive) = async_channel::bounded(1);
+        let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(self.native.mtm()) })
+        else {
+            return receive;
+        };
+        let (identifier, filter) = if policy.home().scheme() == "https" {
+            ("MusicWindowScrollbars", r"^https://music\\.youtube\\.com/")
+        } else {
+            ("MusicWindowFixtureScrollbars", r"^http://127\\.0\\.0\\.1:")
+        };
+        // A CSS-only content rule hides the scrollbar chrome without changing scrolling.
+        let rules = NSString::from_str(&format!(
+            r#"[{{"trigger":{{"url-filter":"{filter}","resource-type":["document"],"load-context":["top-frame"]}},"action":{{"type":"css-display-none","selector":"*::-webkit-scrollbar"}}}}]"#
+        ));
+        let controller = unsafe { self.native.configuration().userContentController() };
+        let done = RcBlock::new(move |rule: *mut WKContentRuleList, _: *mut NSError| {
+            let installed = unsafe { rule.as_ref() }.is_some_and(|rule| {
+                unsafe { controller.addContentRuleList(rule) };
+                true
+            });
+            let _ = send.try_send(installed);
+        });
+        unsafe {
+            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
+                Some(&NSString::from_str(identifier)),
+                Some(&rules),
+                Some(&done),
+            );
         }
         receive
     }
@@ -247,6 +286,10 @@ impl Browser {
         self.native.setHidden(hidden);
     }
 
+    pub fn set_document_visible(&self, visible: bool) {
+        self.native.setAlphaValue(if visible { 1. } else { 0. });
+    }
+
     pub fn is_hidden(&self) -> bool {
         self.native.isHidden()
     }
@@ -259,10 +302,6 @@ impl Browser {
                 || title.isEqualToString(ns_string!("Your browser is deprecated. Please upgrade."))
         })?;
         Some(url)
-    }
-
-    pub fn history_source(&self) -> Weak<WKWebView> {
-        Weak::new(&self.native)
     }
 
     pub fn focus(&self) {
@@ -289,7 +328,7 @@ impl Browser {
             && !self.native.isHiddenOrHasHiddenAncestor()
             && frame.size.width > 0.
             && frame.size.height > 0.
-            // GPUI rounds the child frame outward by up to a point below the native toolbar.
+            // GPUI can round the child frame outward by up to one point.
             && frame.origin.x >= bounds.origin.x - 1.
             && frame.origin.y >= bounds.origin.y - 1.
             && frame.origin.x + frame.size.width <= bounds.origin.x + bounds.size.width + 1.

@@ -13,7 +13,7 @@ import socket
 import struct
 import subprocess
 import sys
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 from time import monotonic
 from uuid import uuid4
 import wave
@@ -22,7 +22,7 @@ import wave
 TIMEOUT = 15
 EXECUTABLE = (
     Path(__file__).resolve().parents[1]
-    / "target/fixture-bundle/Music Window.app/Contents/MacOS/music-window"
+    / "target/fixture-bundle/Youtube Music.app/Contents/MacOS/music-window"
 )
 
 
@@ -74,6 +74,9 @@ class Handler(BaseHTTPRequestHandler):
             # A rendered HTTP error page is not a main-frame transport failure.
             self.close_connection = True
             self.connection.shutdown(socket.SHUT_RDWR)
+        elif self.path == "/loading":
+            if self.server.release_document.wait(TIMEOUT):
+                self.document("<title>Slow fixture</title>")
         elif self.path in ("/unsupported", "/unsupported-period"):
             title = (
                 "Your browser is deprecated. Please upgrade."
@@ -121,6 +124,37 @@ class Handler(BaseHTTPRequestHandler):
                 </script>
             """.replace("SEED", "true" if mode == "seed" else "false")
             self.document(html, self.server.seed if mode == "seed" else None)
+        elif self.path == "/scrollbars":
+            self.document(
+                """
+                <main style="width:200px;height:100px;overflow:scroll">
+                  <div style="width:400px;height:600px">Scroll test</div>
+                </main>
+                <script>
+                  const box = document.querySelector('main');
+                  box.scrollTop = 120;
+                  box.scrollLeft = 80;
+                  const hidden = getComputedStyle(box, '::-webkit-scrollbar').display === 'none';
+                  (async () => {
+                    if (!hidden || box.scrollTop !== 120 || box.scrollLeft !== 80) {
+                      throw new Error('scrollbars');
+                    }
+                    for (let i = 0; i < 2; i++) {
+                      const response = await fetch('/cacheable-scrollbar-asset');
+                      if (await response.text() !== 'ok') throw new Error('cache');
+                    }
+                    await fetch('/scrollbars-ready');
+                  })().catch(() => fetch('/scrollbars-failed'));
+                </script>
+                """
+            )
+        elif self.path == "/cacheable-scrollbar-asset":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
         elif self.path == "/media":
             self.document(
                 """
@@ -284,7 +318,7 @@ def exercise(http, other):
     profile = uuid4()
     with launch(http.origin + "/start", profile) as app:
         app.expect("attached")
-        app.expect("toolbar attached", source="native")
+        app.expect("custom frame attached", source="native")
         app.loaded()
         request(http, "/start")
 
@@ -296,7 +330,7 @@ def exercise(http, other):
 
         http.mode = "flow"
         before = http.trace.mark()
-        navigation = app.send("toolbar Reload")
+        navigation = app.send("reload")
         request(http, "/flow", before)
         app.loaded(navigation)
         app.expect("popup blocked", navigation)
@@ -307,7 +341,7 @@ def exercise(http, other):
             raise RuntimeError("Unexpected popup returned a window to the page")
 
         before = http.trace.mark()
-        app.send("toolbar Back")
+        app.send("back")
         request(http, "/history-back", before)
 
         before = http.trace.mark()
@@ -368,8 +402,8 @@ def check_data_controls(http):
     with launch(http.origin + "/data", profile) as app:
         app.loaded()
         request(http, "/data-present-present", before)
-        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
-        app.expect("cache cleared", app.send("sheet clear"))
+        app.expect("settings opened", app.send("settings"), source="native")
+        app.expect("cache cleared", app.send("clear cache"))
         before = http.trace.mark()
         app.loaded(app.send("reload"))
         request(http, "/data-present-empty", before)
@@ -377,14 +411,12 @@ def check_data_controls(http):
         if SimpleCookie(cookie)["fixture"].value != http.seed:
             raise RuntimeError("Clearing the cache did not preserve the sign-in cookie")
 
-        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
-        app.expect("data sheet confirm", app.send("sheet delete"), source="native")
-        app.expect("data sheet dismissed", app.send("sheet done"), source="native")
+        app.expect("data sheet confirm", app.send("delete data"), source="native")
+        app.expect("data sheet dismissed", app.send("sheet cancel"), source="native")
 
-        app.expect("data sheet open", app.send("toolbar Website Data"), source="native")
-        app.expect("data sheet confirm", app.send("sheet delete"), source="native")
+        app.expect("data sheet confirm", app.send("delete data"), source="native")
         before = http.trace.mark()
-        app.loaded(app.expect("website data deleted", app.send("sheet clear")))
+        app.loaded(app.expect("website data deleted", app.send("sheet confirm")))
         request(http, "/data-empty-empty", before)
         _, (_, cookie) = request(http, "/data", before)
         if "fixture" in SimpleCookie(cookie):
@@ -402,6 +434,34 @@ def check_media(http):
         app.send("media space")
         request(http, "/media-paused")
         app.expect("media paused", app.send("media state"))
+        app.quit()
+
+
+def check_scrollbars_and_cache(http):
+    with launch(http.origin + "/scrollbars", uuid4()) as app:
+        app.loaded()
+        request(http, "/scrollbars-ready")
+        app.quit()
+    requests = [path for path, _ in http.trace.since(0)]
+    if requests.count("/cacheable-scrollbar-asset") != 1:
+        raise RuntimeError("Fresh cacheable resource was not reused")
+
+
+def check_loading_glass(http):
+    http.release_document = Event()
+    with launch(http.origin + "/loading", uuid4()) as app:
+        def check_one_load(after, navigation):
+            try:
+                request(http, "/loading", after)
+                app.expect("loader visible", app.send("loader"), source="native")
+            finally:
+                http.release_document.set()
+            app.loaded(navigation)
+            app.expect("loader hidden", app.send("loader"), source="native")
+
+        check_one_load(0, 0)
+        http.release_document.clear()
+        check_one_load(http.trace.mark(), app.send("reload"))
         app.quit()
 
 
@@ -428,7 +488,11 @@ def main():
         check_data_controls(http)
     with server() as http:
         check_media(http)
-    print("Fixture passed: native toolbar navigation, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut.")
+    with server() as http:
+        check_scrollbars_and_cache(http)
+    with server() as http:
+        check_loading_glass(http)
+    print("Fixture passed: custom frame, navigation actions, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
 
 
 if __name__ == "__main__":
