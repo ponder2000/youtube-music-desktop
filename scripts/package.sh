@@ -18,7 +18,7 @@ case "${1-}:$#" in
     *) echo "Usage: $0 [--fixture]" >&2; exit 2 ;;
 esac
 
-name="Music Window.app"
+name="Youtube Music.app"
 app="$output/$name"
 lock="$root/target/.music-window-package-lock"
 mkdir -p "$output"
@@ -53,6 +53,7 @@ if [[ -e $app || -L $app ]]; then
         if [[ ! -L $entry ]]; then
             case "${entry#"$app"/}" in
                 Contents|Contents/Info.plist|Contents/MacOS|Contents/MacOS/music-window|\
+                Contents/Resources|Contents/Resources/MusicWindow.icns|\
                 Contents/_CodeSignature|Contents/_CodeSignature/CodeResources) continue ;;
             esac
         fi
@@ -67,9 +68,10 @@ cargo "${build[@]}"
 fresh="$stage/$name"
 exe="$fresh/Contents/MacOS/music-window"
 plist="$fresh/Contents/Info.plist"
-mkdir -p "$(dirname "$exe")"
+mkdir -p "$(dirname "$exe")" "$fresh/Contents/Resources"
 install -m 755 "$root/target/$target/release/music-window" "$exe"
 install -m 644 packaging/Info.plist "$plist"
+install -m 644 packaging/MusicWindow.icns "$fresh/Contents/Resources/MusicWindow.icns"
 plutil -insert MusicWindowPackageOwner -string "$bundle_id" "$plist"
 if [[ ${1-} == --fixture ]]; then
     plutil -replace CFBundleIdentifier -string "$bundle_id" "$plist"

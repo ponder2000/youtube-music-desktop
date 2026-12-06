@@ -203,6 +203,10 @@ impl Model {
         self.phase
     }
 
+    pub fn has_document(&self) -> bool {
+        self.has_document
+    }
+
     pub fn retire(&mut self) {
         self.navigation = Navigation::Retired;
     }

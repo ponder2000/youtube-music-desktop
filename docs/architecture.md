@@ -8,7 +8,7 @@ The baseline uses zero application-injected scripts and no optional media integr
 
 ## Daily listening
 
-Launch or reopen the window, sign in through the site if supported, then find, play, queue, and change music there. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. Back, Forward, and Reload are standard AppKit toolbar items in the compact native title bar. When the page is ready it fills the content area. Loading/failure status is contextual, and a known browser rejection shows one native-shell fallback action.
+Launch or reopen the window, sign in through the site if supported, then find, play, queue, and change music there. The window starts centered at 1,000 × 700 points with a 700 × 480 point minimum. It has a draggable rounded rim and a macOS window shadow. Navigation and window actions live in the menu bar, and ⌘, opens GPUI Settings for Open at Login and data controls. Loading/failure status is contextual, and a known browser rejection shows one native-shell fallback action.
 
 ## WebKit integration
 
