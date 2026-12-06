@@ -1,6 +1,7 @@
 use url::Url;
 
 pub const HOME: &str = "https://music.youtube.com/";
+pub const SIGN_IN: &str = "https://music.youtube.com/signin";
 pub type NavigationId = usize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +16,7 @@ pub enum Decision {
     Allow,
     Block,
     OpenExternal(Url),
+    BrowserSignIn,
 }
 
 #[derive(Clone)]
@@ -46,10 +48,7 @@ impl Policy {
     }
 
     pub fn decide(&self, target: &str, kind: NavigationKind) -> Decision {
-        if kind == NavigationKind::Popup
-            || target.trim() != target
-            || target.chars().any(char::is_control)
-        {
+        if target.trim() != target || target.chars().any(char::is_control) {
             return Decision::Block;
         }
 
@@ -71,7 +70,21 @@ impl Policy {
         {
             return Decision::Block;
         }
-        if kind == NavigationKind::Subframe || self.is_site(&url) {
+        if kind == NavigationKind::Subframe {
+            return Decision::Allow;
+        }
+        if (self.is_site(&url) && matches!(url.path(), "/signin" | "/signin/"))
+            || (self.home.scheme() == "https"
+                && url.scheme() == "https"
+                && url.host_str() == Some("accounts.google.com")
+                && url.port().is_none())
+        {
+            return Decision::BrowserSignIn;
+        }
+        if kind == NavigationKind::Popup {
+            return Decision::Block;
+        }
+        if self.is_site(&url) {
             return Decision::Allow;
         }
 
@@ -137,6 +150,7 @@ pub enum Event {
     Terminated,
     Blocked,
     PopupBlocked { user_link: bool },
+    BrowserSignIn { user_link: bool },
     External(Url),
 }
 
@@ -268,6 +282,7 @@ impl Model {
             Event::ResponseStatus(_)
             | Event::Blocked
             | Event::PopupBlocked { .. }
+            | Event::BrowserSignIn { .. }
             | Event::External(_) => {}
             _ => return false,
         }
@@ -298,7 +313,6 @@ mod tests {
         for target in [
             HOME,
             "https://music.youtube.com:443/watch?v=1",
-            "https://accounts.google.com/signin",
             "https://consent.youtube.com/",
             "https://consent.google.com/",
         ] {
@@ -328,7 +342,7 @@ mod tests {
     #[test]
     fn popups_are_cancelled_and_subframes_can_load_off_origin() {
         let policy = Policy::production();
-        for target in [HOME, "https://accounts.google.com/", "https://example.com/"] {
+        for target in [HOME, "https://example.com/"] {
             assert_eq!(
                 policy.decide(target, NavigationKind::Popup),
                 Decision::Block
@@ -342,6 +356,28 @@ mod tests {
             policy.decide("mailto:example@example.com", NavigationKind::Subframe),
             Decision::Block
         );
+    }
+
+    #[test]
+    fn account_navigation_requests_a_clean_browser_sign_in() {
+        let policy = Policy::production();
+        for kind in [CLICK, REDIRECT, NavigationKind::Popup] {
+            for target in [
+                SIGN_IN,
+                "https://music.youtube.com/signin/?next=https://example.com/",
+                "https://accounts.google.com/v3/signin/challenge?token=private",
+            ] {
+                assert_eq!(policy.decide(target, kind), Decision::BrowserSignIn);
+            }
+            for target in [
+                "http://accounts.google.com/signin",
+                "https://accounts.google.com:444/signin",
+                "https://user@accounts.google.com/signin",
+                "https://accounts.google.com./signin",
+            ] {
+                assert_eq!(policy.decide(target, kind), Decision::Block);
+            }
+        }
     }
 
     #[test]

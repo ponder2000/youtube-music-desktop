@@ -423,7 +423,7 @@ define_class!(
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]
         fn action_policy(
             &self,
-            _: &WKWebView,
+            view: &WKWebView,
             action: &WKNavigationAction,
             answer: &DynBlock<dyn Fn(WKNavigationActionPolicy)>,
         ) {
@@ -453,6 +453,13 @@ define_class!(
                 _ => Decision::Block,
             };
             let webkit_policy = match decision {
+                Decision::BrowserSignIn => {
+                    let user_link = link
+                        && !self.has_provisional_navigation()
+                        && current_url(view).is_some_and(|url| self.ivars().policy.is_site(&url));
+                    self.send(Event::BrowserSignIn { user_link });
+                    WKNavigationActionPolicy::Cancel
+                }
                 _ if kind == NavigationKind::Popup => {
                     self.send(Event::PopupBlocked { user_link: link });
                     WKNavigationActionPolicy::Cancel
@@ -501,20 +508,25 @@ define_class!(
             {
                 self.send(Event::ResponseStatus(status));
             }
-            let allowed_origin = !main
-                || response
+            let decision = if main {
+                response
                     .URL()
                     .and_then(|url| url.absoluteString())
-                    .is_some_and(|url| {
-                        matches!(
-                            self.ivars().policy.decide(
-                                &url.to_string(),
-                                NavigationKind::MainFrame { user_link: false }
-                            ),
-                            Decision::Allow
+                    .map_or(Decision::Block, |url| {
+                        self.ivars().policy.decide(
+                            &url.to_string(),
+                            NavigationKind::MainFrame { user_link: false },
                         )
-                    });
-            let policy = if allowed_origin
+                    })
+            } else {
+                Decision::Allow
+            };
+            if decision == Decision::BrowserSignIn {
+                self.send(Event::BrowserSignIn { user_link: false });
+                answer.call((WKNavigationResponsePolicy::Cancel,));
+                return;
+            }
+            let policy = if decision == Decision::Allow
                 && !attachment
                 && unsafe { navigation_response.canShowMIMEType() }
             {

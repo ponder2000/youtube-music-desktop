@@ -32,7 +32,7 @@ Release builds are ad-hoc signed and not notarized. macOS may show a first-launc
 - **Move the window** by dragging its thin rounded rim. Navigation, full screen, and **Open in Browser** are in the **View** menu.
 - **Open Settings** with **⌘,** for Open at Login, Clear Cache, and Delete All Data. Clear Cache preserves sign-in cookies; Delete All Data resets the app’s local WebKit profile.
 - **See loading without a layout shift.** Native Liquid Glass indicators appear on macOS 26 and later, with a blurred material on older versions. Scrollbars are hidden while scrolling remains available.
-- **Sign in via your browser** with **View → Sign In in Default Browser…**. That session stays in the browser. If Google accepts sign-in inside the app, WebKit keeps that separate session locally across launches.
+- **Sign in via your browser.** The site’s **Sign in** link and **View → Sign In in Default Browser…** use your default browser. Passkeys can be completed there. That session stays in the browser, so use YouTube Music there for your signed-in library.
 
 The app respects YouTube Music’s cache headers. It reuses cacheable resources; it doesn’t keep an offline copy of the site. Closing the window keeps the current WebView alive for Dock reopen. Quit ends the session.
 

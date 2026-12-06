@@ -15,7 +15,7 @@ use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    model::{BrowserEvent, Event, Failure, Model, Phase, Policy},
+    model::{BrowserEvent, Event, Failure, Model, Phase, Policy, SIGN_IN},
     webview::Browser,
 };
 
@@ -302,6 +302,7 @@ impl Shell {
                 self.status = Some("External link.");
                 self.report("webview blocked");
             }
+            Event::BrowserSignIn { user_link } => self.offer_browser_sign_in(user_link, cx),
             Event::Blocked => {
                 self.external = None;
                 self.status = Some("Navigation blocked.");
@@ -354,7 +355,9 @@ impl Shell {
                 }
             }
             Event::Failed(..) | Event::Terminated => {
-                self.status = None;
+                if !self.is_offering_sign_in() || matches!(event, Event::Terminated) {
+                    self.status = None;
+                }
                 self.report("webview fail");
             }
         }
@@ -498,6 +501,32 @@ impl Shell {
         self.open_url(self.launch.policy.browser_url(current.as_ref()), cx);
     }
 
+    fn offer_browser_sign_in(&mut self, open_now: bool, cx: &mut Context<Self>) {
+        let url = Url::parse(SIGN_IN).expect("valid YouTube Music sign-in URL");
+        self.external = Some(url.clone());
+        self.status = Some("Sign in to YouTube Music in your browser.");
+        if open_now && self.launch.mode == Mode::Normal {
+            self.open_url(url, cx);
+        }
+        self.report(if open_now {
+            "webview browser sign-in clicked"
+        } else {
+            "webview browser sign-in offered"
+        });
+    }
+
+    fn is_offering_sign_in(&self) -> bool {
+        self.external
+            .as_ref()
+            .is_some_and(|url| url.as_str() == SIGN_IN)
+    }
+
+    fn open_pending_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.external.clone() {
+            self.open_url(url, cx);
+        }
+    }
+
     fn open_url(&mut self, url: Url, cx: &mut Context<Self>) {
         const BROWSER_ERROR: &str = "Couldn’t open the default browser.";
         let opened = NSURL::URLWithString(&NSString::from_str(url.as_str()))
@@ -514,6 +543,11 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let phase = self.model.phase();
+        let external_label = if self.is_offering_sign_in() {
+            "Continue in Browser ↗"
+        } else {
+            "Open Link ↗"
+        };
         let status = self.status.unwrap_or(match phase {
             Phase::Loading | Phase::Ready => "",
             Phase::Failed(Failure::Offline) => "You’re offline.",
@@ -642,14 +676,18 @@ impl Render for Shell {
                     div()
                         .id("open-external")
                         .role(Role::Button)
+                        .focusable()
+                        .tab_index(0)
                         .text_color(accent)
                         .cursor_pointer()
-                        .child("Open Link ↗")
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            if let Some(url) = shell.external.clone() {
-                                shell.open_url(url, cx);
+                        .child(external_label)
+                        .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                shell.open_pending_link(cx);
+                                cx.stop_propagation();
                             }
                         }))
+                        .on_click(cx.listener(|shell, _, _, cx| shell.open_pending_link(cx)))
                 }))
         }))
         .child(
@@ -770,8 +808,8 @@ fn install_menus(
     on_window_action::<Reload>(cx, window, Shell::retry);
     on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
     on_window_action::<SignInInBrowser>(cx, window, |shell, _, cx| {
-        let url = Url::parse("https://music.youtube.com/signin").expect("valid YouTube Music URL");
-        shell.open_url(url, cx);
+        shell.offer_browser_sign_in(true, cx);
+        cx.notify();
     });
     on_window_action::<FocusPage>(cx, window, |shell, _, _| {
         if let Some(browser) = &shell.browser {

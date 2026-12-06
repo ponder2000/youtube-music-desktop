@@ -77,6 +77,13 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/loading":
             if self.server.release_document.wait(TIMEOUT):
                 self.document("<title>Slow fixture</title>")
+        elif self.path == "/signin-link":
+            self.document(
+                '<title>Sign-in fixture</title><a style="position:fixed;inset:0" '
+                'href="/signin?state=fixture">Sign in</a>'
+            )
+        elif self.path == "/signin-redirect":
+            self.redirect("/signin?state=fixture")
         elif self.path in ("/unsupported", "/unsupported-period"):
             title = (
                 "Your browser is deprecated. Please upgrade."
@@ -447,6 +454,18 @@ def check_scrollbars_and_cache(http):
         raise RuntimeError("Fresh cacheable resource was not reused")
 
 
+def check_browser_sign_in(http):
+    with launch(http.origin + "/signin-link", uuid4()) as app:
+        app.loaded()
+        app.expect("browser sign-in clicked", app.send("media click"))
+        app.quit()
+    with launch(http.origin + "/signin-redirect", uuid4()) as app:
+        app.expect("browser sign-in offered")
+        app.quit()
+    if any(path.startswith("/signin?") for path, _ in http.trace.since(0)):
+        raise RuntimeError("A sign-in navigation reached the embedded destination")
+
+
 def check_loading_glass(http):
     http.release_document = Event()
     with launch(http.origin + "/loading", uuid4()) as app:
@@ -491,8 +510,10 @@ def main():
     with server() as http:
         check_scrollbars_and_cache(http)
     with server() as http:
+        check_browser_sign_in(http)
+    with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
+    print("Fixture passed: custom frame, navigation actions, browser sign-in handoff, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
 
 
 if __name__ == "__main__":

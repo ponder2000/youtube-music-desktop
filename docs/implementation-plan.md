@@ -23,14 +23,14 @@
 | Native WebKit | Controlled loopback fixture in the shipping adapter for real navigation, popups, failure and restoration. Read the cookie on the first request after relaunch before minting a new one, then check a different store receives no cookie. Verify the expected store at runtime. Core code never needs a bridge, so bridge-payload tests apply only if one is added. |
 | Build and bundle | ARM64 `cargo fmt --check`, locked Clippy/tests/build, plist lint, architecture, minimum deployment target, signature verification. Launch the normal packaged executable through Launch Services in smoke mode: require a document commit, an attached visible child of nonzero size, an isolated nonpersistent store and an empty native user-script list. Separately check persistent named stores with the fixture bundle. |
 | Live packaged app | Fresh signed-out launch; visible/audible playback with zero injected scripts; page focus, resize, track changes, minimize/restore, close/Dock reopen, offline/retry and quit/relaunch. |
-| Account | User signs in from a fresh profile, or records Google’s policy rejection; if accepted, quit/relaunch and verify Library. Check browser fallback separately. |
+| Account | Verify that a Music sign-in click opens the official sign-in entry in the default browser, and a redirect offers a confirmation action. Complete Google verification in the browser with the account owner. |
 | Media | Physical Play/Pause, Previous and Next; Control Center metadata/commands and updates after a track change, focused and minimized. Native controls ship only if independently verified. |
 
 ## Release steps
 
 Build with the pinned toolchain and lockfile, assemble an ARM64 bundle reproducibly from checked-in inputs, sign ad hoc for local use and check the signature. Verify the bundle on an Apple Silicon GUI session with a disposable profile before adopting it for daily use. For sharing beyond local testing, separately do Developer ID signing, notarization and a fresh quarantined install; ad hoc signing does not verify Gatekeeper distribution.
 
-The current bundle loads the live service with the Safari product suffix. The end-to-end playback and authenticated session release gates are still open. The installable browser web app is the daily-use fallback.
+The current bundle loads the live service with the Safari product suffix. End-to-end playback is a separate check. Authenticated listening uses the default browser or its installable web app.
 
 CI can run deterministic tests, build and validate the bundle on ARM64 macOS without contacting YouTube. A WebKit fixture needs a GUI-capable job. Live service results and physical media-key results belong in the Mac smoke record, outside CI.
 
@@ -50,6 +50,6 @@ CI can run deterministic tests, build and validate the bundle on ARM64 macOS wit
 
 1. In a disposable macOS user, launch the packaged app from Finder; confirm a normal Dock entry, a signed-out Home, and usable search. Open the menu while the page has keyboard focus, then resize the window and click/scroll/type inside the page. No source-tree files should be required at runtime.
 2. Play a track through the site with no optional features. Confirm audio, queue another track and advance to it. Check minimize/restore, then close and click the Dock icon; look for the same page, playback position, and queue. Quit and confirm audio ends.
-3. With a consenting Google account owner, sign in using the site’s own flow and any requested verification. Check Library, quit, reopen and check Library again. Record Google’s exact rejection if authentication is refused. Check the default-browser fallback separately.
+3. Click the site’s Sign in link and confirm the default browser opens. With a consenting Google account owner, complete verification there and check Library in the browser. The separate app profile remains signed out.
 4. Disable networking while a page is open, try a full document navigation or Reload, restore networking and Retry. Confirm recovery does not sign out. An already-buffered track may continue; no app-level offline or stall detection is claimed for site-internal requests.
 5. With other media apps idle, exercise physical play/pause, next and previous and inspect Control Center while focused, backgrounded, and minimized. Check metadata changes on the next track. Record each capability separately.
