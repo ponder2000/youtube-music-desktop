@@ -72,7 +72,12 @@ pub fn find(base: &str, track: &Track) -> Result<Vec<Line>, String> {
     if track.title.is_empty() {
         return Err("No track is playing.".into());
     }
+    // ureq defaults to rustls; this build uses the system TLS stack instead.
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
@@ -174,6 +179,17 @@ mod tests {
         assert_eq!(select(&records, 11.5).unwrap()[0].text, "right");
         assert!(select(&records, 90.).is_ok());
         assert!(select(&serde_json::json!([]), 10.).is_err());
+    }
+
+    #[test]
+    #[ignore = "contacts lrclib.net"]
+    fn live_lookup_returns_synced_lines() {
+        let track = Track {
+            title: "Kesariya".into(),
+            artist: "Arijit Singh".into(),
+            ..Track::default()
+        };
+        assert!(!find("https://lrclib.net", &track).unwrap().is_empty());
     }
 
     #[test]

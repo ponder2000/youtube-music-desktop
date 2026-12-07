@@ -199,6 +199,7 @@ impl Shell {
         }
     }
 
+    #[cfg_attr(not(feature = "fixture"), allow(dead_code))]
     fn report_dynamic(&self, line: String) {
         if self.launch.mode != Mode::Normal {
             println!("{line}");
@@ -321,7 +322,13 @@ impl Shell {
                 let base = lyrics::base_url(&self.launch.policy);
                 cx.spawn_in(window, async move |shell, cx| {
                     let found = cx
-                        .background_spawn(async move { lyrics::find(&base, &track) })
+                        .background_spawn(async move {
+                            // A third-party HTTP stack must never take the player down.
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                lyrics::find(&base, &track)
+                            }))
+                            .unwrap_or_else(|_| Err("Lyrics lookup failed.".into()))
+                        })
                         .await;
                     let _ = shell.update(cx, |shell, cx| {
                         if let Some(browser) = &shell.browser {
