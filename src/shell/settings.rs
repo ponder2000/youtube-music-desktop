@@ -114,7 +114,7 @@ impl Settings {
     }
 
     fn open_credit(&mut self, _: &mut Window, _: &mut Context<Self>) {
-        if let Some(url) = NSURL::URLWithString(ns_string!("https://x.com/chothathanos")) {
+        if let Some(url) = NSURL::URLWithString(ns_string!("https://x.com/chotathanos")) {
             NSWorkspace::sharedWorkspace().openURL(&url);
         }
     }
@@ -280,8 +280,8 @@ impl Render for Settings {
                     .child("Developed by")
                     .child(control(
                         "credit",
-                        "Open @chothathanos on X".to_string(),
-                        "@chothathanos ↗",
+                        "Open @chotathanos on X".to_string(),
+                        "@chotathanos ↗",
                         true,
                         foreground,
                         Self::open_credit,

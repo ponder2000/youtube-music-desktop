@@ -87,4 +87,4 @@ The smoke check verifies that the live Music page loads; it doesn’t verify Goo
 
 ---
 
-Developed by [@chothathanos](https://x.com/chothathanos). An unofficial Mac wrapper, independent of YouTube and Google.
+Developed by [@chotathanos on X](https://x.com/chotathanos). An unofficial Mac wrapper, independent of YouTube and Google.
