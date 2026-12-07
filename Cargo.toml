@@ -18,7 +18,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSAl
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSBundle", "NSDate", "NSError", "NSSet", "NSURLRequest", "NSUUID"] }
 objc2-quartz-core = { version = "0.3.2", default-features = false, features = ["CALayer"] }
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["SMAppService", "objc2", "objc2-foundation"] }
-objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKContentRuleList", "WKContentRuleListStore", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKUserContentController", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataRecord", "WKWebsiteDataStore", "block2"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["WKContentWorld", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKUserContentController", "WKUserScript", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataRecord", "WKWebsiteDataStore", "block2"] }
 url = "2"
 uuid = "1"
 wry = { version = "=0.57.3", default-features = false }

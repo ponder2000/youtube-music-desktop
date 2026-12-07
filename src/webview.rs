@@ -21,16 +21,20 @@ use objc2_foundation::{
     NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache,
-    WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
+    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache,
+    WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 use url::Url;
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtMacOS};
 
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
+
+mod sign_in_trace;
+pub use sign_in_trace::AccountTrace;
+use sign_in_trace::SignInTrace;
 
 pub struct Browser {
     entity: Entity<WebView>,
@@ -81,9 +85,14 @@ impl Browser {
         cx: &mut App,
         profile: Option<[u8; 16]>,
         policy: Policy,
+        trace_sign_in: AccountTrace,
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
+        if trace_sign_in == AccountTrace::Isolated && profile.is_some() {
+            return Err("Sign-in tracing requires an isolated profile".into());
+        }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
+        let style_scrollbars = profile.is_some();
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let store = match profile {
@@ -94,11 +103,35 @@ impl Browser {
             };
             config.setWebsiteDataStore(&store);
             config.setApplicationNameForUserAgent(Some(&safari_product_tokens()));
+            if style_scrollbars {
+                let origin = policy.home().origin().ascii_serialization();
+                // Hiding only the WebKit pseudo-element can leave a native scrollbar gutter.
+                let source = NSString::from_str(&format!(
+                    r#"(() => {{
+                        if (location.origin !== "{origin}") return;
+                        const sheet = new CSSStyleSheet();
+                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; }}
+                            *::-webkit-scrollbar {{ display: none !important; }}`);
+                        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+                    }})();"#
+                ));
+                let world =
+                    WKContentWorld::worldWithName(ns_string!("Music Window Appearance"), mtm);
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        mtm.alloc(),
+                        &source,
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                        &world,
+                    );
+                config.userContentController().addUserScript(&script);
+            }
             config
         };
         #[cfg(feature = "fixture")]
         let fixture = policy.home().scheme() == "http";
-        let delegate = NavigationDelegate::new(mtm, policy, sender);
+        let delegate = NavigationDelegate::new(mtm, policy, trace_sign_in, sender);
         let popup_delegate = delegate.clone();
         let builder = WebViewBuilder::new()
             .with_autoplay(false)
@@ -137,7 +170,7 @@ impl Browser {
             if !valid_store {
                 return Err("WebKit did not use the requested website data store".into());
             }
-            if !view.raw().manager().userScripts().is_empty() {
+            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) {
                 return Err("WebKit unexpectedly contains user scripts".into());
             }
             #[cfg(feature = "fixture")]
@@ -178,39 +211,6 @@ impl Browser {
                     &NSDate::distantPast(),
                     &done,
                 );
-        }
-        receive
-    }
-
-    pub fn hide_scrollbars(&self, policy: &Policy) -> async_channel::Receiver<bool> {
-        let (send, receive) = async_channel::bounded(1);
-        let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(self.native.mtm()) })
-        else {
-            return receive;
-        };
-        let (identifier, filter) = if policy.home().scheme() == "https" {
-            ("MusicWindowScrollbars", r"^https://music\\.youtube\\.com/")
-        } else {
-            ("MusicWindowFixtureScrollbars", r"^http://127\\.0\\.0\\.1:")
-        };
-        // A CSS-only content rule hides the scrollbar chrome without changing scrolling.
-        let rules = NSString::from_str(&format!(
-            r#"[{{"trigger":{{"url-filter":"{filter}","resource-type":["document"],"load-context":["top-frame"]}},"action":{{"type":"css-display-none","selector":"*::-webkit-scrollbar"}}}}]"#
-        ));
-        let controller = unsafe { self.native.configuration().userContentController() };
-        let done = RcBlock::new(move |rule: *mut WKContentRuleList, _: *mut NSError| {
-            let installed = unsafe { rule.as_ref() }.is_some_and(|rule| {
-                unsafe { controller.addContentRuleList(rule) };
-                true
-            });
-            let _ = send.try_send(installed);
-        });
-        unsafe {
-            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
-                Some(&NSString::from_str(identifier)),
-                Some(&rules),
-                Some(&done),
-            );
         }
         receive
     }
@@ -350,6 +350,8 @@ struct Navigations {
 
 struct DelegateState {
     policy: Policy,
+    signing_in: Cell<bool>,
+    sign_in_trace: SignInTrace,
     sender: Sender<BrowserEvent>,
     generation: Cell<u64>,
     navigations: RefCell<Navigations>,
@@ -375,7 +377,21 @@ define_class!(
         fn committed(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
             if let Some(navigation) = navigation {
                 let id = self.track(navigation, Some(false));
-                self.send(Event::Committed(id, current_url(view)));
+                let url = current_url(view);
+                let state = self.ivars();
+                if let Some(url) = &url {
+                    if url.host_str() == Some("accounts.google.com") {
+                        state.signing_in.set(true);
+                    } else if state.policy.is_site(url)
+                        && !matches!(url.path(), "/signin" | "/signin/")
+                    {
+                        state.signing_in.set(false);
+                    }
+                }
+                self.ivars()
+                    .sign_in_trace
+                    .committed(&self.ivars().policy, url.as_ref());
+                self.send(Event::Committed(id, url));
             }
         }
 
@@ -408,6 +424,7 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn terminated(&self, _: &WKWebView) {
+            self.ivars().signing_in.set(false);
             for entry in self
                 .ivars()
                 .navigations
@@ -445,13 +462,29 @@ define_class!(
                 ),
                 Some(_) => (NavigationKind::Subframe, false),
             };
-            let url = unsafe { action.request().URL() }.and_then(|url| url.absoluteString());
-            let decision = match url {
-                Some(url) if !unsafe { action.shouldPerformDownload() } => {
-                    self.ivars().policy.decide(&url.to_string(), kind)
+            let url = unsafe { action.request().URL() }
+                .and_then(|url| url.absoluteString())
+                .map(|url| url.to_string());
+            let download = unsafe { action.shouldPerformDownload() };
+            let normal = match url.as_deref() {
+                Some(url) if !download => {
+                    self.ivars()
+                        .policy
+                        .decide_in_sign_in(url, kind, self.ivars().signing_in.get())
                 }
                 _ => Decision::Block,
             };
+            let decision = self.ivars().sign_in_trace.check(
+                if download {
+                    "action-download"
+                } else {
+                    "action"
+                },
+                kind,
+                url.as_deref(),
+                normal,
+                !download,
+            );
             let webkit_policy = match decision {
                 _ if kind == NavigationKind::Popup => {
                     self.send(Event::PopupBlocked { user_link: link });
@@ -501,23 +534,39 @@ define_class!(
             {
                 self.send(Event::ResponseStatus(status));
             }
-            let allowed_origin = !main
-                || response
+            let showable = unsafe { navigation_response.canShowMIMEType() };
+            let decision = if main {
+                let url = response
                     .URL()
                     .and_then(|url| url.absoluteString())
-                    .is_some_and(|url| {
-                        matches!(
-                            self.ivars().policy.decide(
-                                &url.to_string(),
-                                NavigationKind::MainFrame { user_link: false }
-                            ),
-                            Decision::Allow
+                    .map(|url| url.to_string());
+                let kind = NavigationKind::MainFrame { user_link: false };
+                let safe = !attachment && showable;
+                let normal = if safe {
+                    url.as_deref().map_or(Decision::Block, |url| {
+                        self.ivars().policy.decide_in_sign_in(
+                            url,
+                            kind,
+                            self.ivars().signing_in.get(),
                         )
-                    });
-            let policy = if allowed_origin
-                && !attachment
-                && unsafe { navigation_response.canShowMIMEType() }
-            {
+                    })
+                } else {
+                    Decision::Block
+                };
+                let stage = if attachment {
+                    "response-attachment"
+                } else if !showable {
+                    "response-unshowable"
+                } else {
+                    "response"
+                };
+                self.ivars()
+                    .sign_in_trace
+                    .check(stage, kind, url.as_deref(), normal, safe)
+            } else {
+                Decision::Allow
+            };
+            let policy = if decision == Decision::Allow && !attachment && showable {
                 WKNavigationResponsePolicy::Allow
             } else {
                 if main {
@@ -531,9 +580,16 @@ define_class!(
 );
 
 impl NavigationDelegate {
-    fn new(mtm: MainThreadMarker, policy: Policy, sender: Sender<BrowserEvent>) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        policy: Policy,
+        trace_sign_in: AccountTrace,
+        sender: Sender<BrowserEvent>,
+    ) -> Retained<Self> {
         let delegate = mtm.alloc::<Self>().set_ivars(DelegateState {
             policy,
+            signing_in: Cell::new(false),
+            sign_in_trace: SignInTrace::new(trace_sign_in),
             sender,
             generation: Cell::new(0),
             navigations: RefCell::default(),
@@ -586,10 +642,12 @@ impl NavigationDelegate {
     }
 
     fn failed(&self, navigation: Option<&WKNavigation>, error: &NSError) {
+        let failure = failure_kind(error);
+        self.ivars().sign_in_trace.failure(failure, error.code());
         if let Some(navigation) = navigation {
             self.send(Event::Failed(
                 self.track(navigation, Some(false)),
-                failure_kind(error),
+                failure,
                 failing_url(error),
             ));
         }

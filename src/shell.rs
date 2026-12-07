@@ -15,8 +15,8 @@ use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    model::{BrowserEvent, Event, Failure, Model, Phase, Policy},
-    webview::Browser,
+    model::{BrowserEvent, Event, Failure, Model, Phase, Policy, SIGN_IN},
+    webview::{AccountTrace, Browser},
 };
 
 const APP_NAME: &str = "Youtube Music";
@@ -32,6 +32,7 @@ actions!(
         Forward,
         Reload,
         OpenInBrowser,
+        SignInHere,
         SignInInBrowser,
         FocusPage,
         OpenSettings,
@@ -52,6 +53,8 @@ actions!(
 enum Mode {
     Normal,
     Smoke,
+    SignInTrace,
+    AccountRedirectTrace,
     #[cfg(feature = "fixture")]
     Fixture,
 }
@@ -76,6 +79,17 @@ impl Launch {
                 profile: None,
                 policy: Policy::production(),
             }),
+            [flag] if flag == "--trace-account-redirects" => Ok(Self {
+                mode: Mode::AccountRedirectTrace,
+                profile: Some(PRODUCTION_PROFILE),
+                policy: Policy::production(),
+            }),
+            #[cfg(feature = "fixture")]
+            [flag] if flag == "--trace-sign-in" => Ok(Self {
+                mode: Mode::SignInTrace,
+                profile: None,
+                policy: Policy::production(),
+            }),
             #[cfg(feature = "fixture")]
             [flag, url, uuid] if flag == "--fixture" => {
                 let url = url.to_str().ok_or("invalid fixture URL")?;
@@ -94,10 +108,19 @@ impl Launch {
             }
             _ => {
                 #[cfg(feature = "fixture")]
-                return Err("usage: music-window [--smoke | --fixture URL UUID]");
+                return Err(
+                    "usage: music-window [--smoke | --trace-account-redirects | --trace-sign-in | --fixture URL UUID]",
+                );
                 #[cfg(not(feature = "fixture"))]
-                return Err("usage: music-window [--smoke]");
+                return Err("usage: music-window [--smoke | --trace-account-redirects]");
             }
+        }
+    }
+    fn account_trace(&self) -> AccountTrace {
+        match self.mode {
+            Mode::SignInTrace => AccountTrace::Isolated,
+            Mode::AccountRedirectTrace => AccountTrace::Observe,
+            _ => AccountTrace::Off,
         }
     }
 }
@@ -133,6 +156,7 @@ struct Shell {
     removing_data: bool,
     data_status: Option<&'static str>,
     loader: Option<glass::GlassLoader>,
+    trace_host: Option<String>,
 }
 
 impl Shell {
@@ -150,6 +174,7 @@ impl Shell {
             removing_data: false,
             data_status: None,
             loader: None,
+            trace_host: None,
         };
         shell.build(window, cx);
         shell
@@ -172,6 +197,7 @@ impl Shell {
             cx,
             self.launch.profile,
             self.launch.policy.clone(),
+            self.launch.account_trace(),
             sender,
         ) else {
             self.fail("Web view couldn’t start.");
@@ -217,25 +243,16 @@ impl Shell {
             self.report("native custom frame attached");
         }
         self.report("webview attached");
-        let view = browser.entity().entity_id();
-        let appearance = browser.hide_scrollbars(&self.launch.policy);
-        cx.spawn(async move |shell, cx| {
-            let installed = appearance.recv().await.unwrap_or(false);
-            let _ = shell.update(cx, |shell, cx| {
-                if shell
-                    .browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.entity().entity_id() == view)
-                {
-                    if !installed {
-                        shell.report("webview scrollbar rule unavailable");
-                    }
-                    shell.attached = true;
-                    shell.navigate(true, cx);
-                }
-            });
-        })
-        .detach();
+        self.attached = true;
+        let start = if self.launch.mode == Mode::SignInTrace {
+            self.report(
+                "sign-in trace: temporary profile; relaxed Google and YouTube HTTPS navigation",
+            );
+            Url::parse(SIGN_IN).expect("valid Music sign-in URL")
+        } else {
+            self.launch.policy.home().clone()
+        };
+        self.navigate(Some(start), cx);
     }
 
     fn fail(&mut self, message: &'static str) {
@@ -321,6 +338,15 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
+                if self.launch.account_trace() != AccountTrace::Off {
+                    self.trace_host = url.as_ref().and_then(Url::host_str).map(str::to_owned);
+                }
+                if url
+                    .as_ref()
+                    .is_some_and(|url| url.host_str() == Some("accounts.google.com"))
+                {
+                    self.status = Some("Passkey not working? Choose Try another way.");
+                }
                 self.committed = url
                     .as_ref()
                     .is_some_and(|url| self.launch.policy.is_site(url));
@@ -361,10 +387,10 @@ impl Shell {
         cx.notify();
     }
 
-    fn navigate(&mut self, home: bool, cx: &mut Context<Self>) {
+    fn navigate(&mut self, destination: Option<Url>, cx: &mut Context<Self>) {
         let Some(browser) = &self.browser else { return };
         let current = browser.current_url();
-        let can_reload = !home
+        let can_reload = destination.is_none()
             && current.is_some()
             && self.status.is_none()
             && !matches!(self.model.phase(), Phase::Failed(_) | Phase::Terminated);
@@ -374,10 +400,10 @@ impl Shell {
         self.fallback_reported = false;
         self.model.retire();
         browser.set_hidden(false);
-        let id = if can_reload {
+        let id = if let Some(url) = destination {
+            browser.load(&url)
+        } else if can_reload {
             browser.reload()
-        } else if home {
-            browser.load(self.launch.policy.home())
         } else {
             let url = self
                 .model
@@ -397,7 +423,7 @@ impl Shell {
             return;
         }
         if self.attached {
-            self.navigate(false, cx);
+            self.navigate(None, cx);
         } else if self.browser.is_none() {
             self.build(window, cx);
         }
@@ -498,6 +524,12 @@ impl Shell {
         self.open_url(self.launch.policy.browser_url(current.as_ref()), cx);
     }
 
+    fn open_pending_link(&mut self, cx: &mut Context<Self>) {
+        if let Some(url) = self.external.clone() {
+            self.open_url(url, cx);
+        }
+    }
+
     fn open_url(&mut self, url: Url, cx: &mut Context<Self>) {
         const BROWSER_ERROR: &str = "Couldn’t open the default browser.";
         let opened = NSURL::URLWithString(&NSString::from_str(url.as_str()))
@@ -544,6 +576,19 @@ impl Render for Shell {
             .bg(rgb(0x171820))
             .text_color(rgb(0xf0f0f4))
             .p(px(5.))
+            .children((self.launch.account_trace() != AccountTrace::Off).then(|| {
+                let host = self.trace_host.as_deref().unwrap_or("not yet loaded");
+                let label = if self.launch.mode == Mode::SignInTrace {
+                    "Temporary sign-in trace"
+                } else {
+                    "Account redirect trace · normal profile"
+                };
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .child(format!("{label} · Current host: {host}"))
+            }))
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 let rim = px(6.);
                 let size = window.viewport_size();
@@ -642,14 +687,18 @@ impl Render for Shell {
                     div()
                         .id("open-external")
                         .role(Role::Button)
+                        .focusable()
+                        .tab_index(0)
                         .text_color(accent)
                         .cursor_pointer()
                         .child("Open Link ↗")
-                        .on_click(cx.listener(|shell, _, _, cx| {
-                            if let Some(url) = shell.external.clone() {
-                                shell.open_url(url, cx);
+                        .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                shell.open_pending_link(cx);
+                                cx.stop_propagation();
                             }
                         }))
+                        .on_click(cx.listener(|shell, _, _, cx| shell.open_pending_link(cx)))
                 }))
         }))
         .child(
@@ -769,9 +818,12 @@ fn install_menus(
     on_window_action::<Forward>(cx, window, |shell, _, cx| shell.history(true, cx));
     on_window_action::<Reload>(cx, window, Shell::retry);
     on_window_action::<OpenInBrowser>(cx, window, |shell, _, cx| shell.open_in_browser(cx));
+    on_window_action::<SignInHere>(cx, window, |shell, _, cx| {
+        let url = Url::parse(SIGN_IN).expect("valid Music sign-in URL");
+        shell.navigate(Some(url), cx);
+    });
     on_window_action::<SignInInBrowser>(cx, window, |shell, _, cx| {
-        let url = Url::parse("https://music.youtube.com/signin").expect("valid YouTube Music URL");
-        shell.open_url(url, cx);
+        shell.open_url(Url::parse(SIGN_IN).expect("valid Music sign-in URL"), cx);
     });
     on_window_action::<FocusPage>(cx, window, |shell, _, _| {
         if let Some(browser) = &shell.browser {
@@ -843,6 +895,7 @@ fn install_menus(
             MenuItem::action("Forward", Forward),
             MenuItem::action("Reload or Retry", Reload),
             MenuItem::action("Open in Browser", OpenInBrowser),
+            MenuItem::action("Sign In to This App…", SignInHere),
             MenuItem::action("Sign In in Default Browser…", SignInInBrowser),
             MenuItem::action("Focus Page", FocusPage),
             MenuItem::action("Toggle Full Screen", ToggleFullscreen),

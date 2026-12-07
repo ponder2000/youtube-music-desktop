@@ -23,14 +23,14 @@
 | Native WebKit | Controlled loopback fixture in the shipping adapter for real navigation, popups, failure and restoration. Read the cookie on the first request after relaunch before minting a new one, then check a different store receives no cookie. Verify the expected store at runtime. Core code never needs a bridge, so bridge-payload tests apply only if one is added. |
 | Build and bundle | ARM64 `cargo fmt --check`, locked Clippy/tests/build, plist lint, architecture, minimum deployment target, signature verification. Launch the normal packaged executable through Launch Services in smoke mode: require a document commit, an attached visible child of nonzero size, an isolated nonpersistent store and an empty native user-script list. Separately check persistent named stores with the fixture bundle. |
 | Live packaged app | Fresh signed-out launch; visible/audible playback with zero injected scripts; page focus, resize, track changes, minimize/restore, close/Dock reopen, offline/retry and quit/relaunch. |
-| Account | User signs in from a fresh profile, or records Google’s policy rejection; if accepted, quit/relaunch and verify Library. Check browser fallback separately. |
+| Account | Verify that the in-app sign-in navigation and return path are allowed and that a fixture session survives relaunch. Complete a Google-offered alternate method with the account owner to verify the real Premium session. |
 | Media | Physical Play/Pause, Previous and Next; Control Center metadata/commands and updates after a track change, focused and minimized. Native controls ship only if independently verified. |
 
 ## Release steps
 
 Build with the pinned toolchain and lockfile, assemble an ARM64 bundle reproducibly from checked-in inputs, sign ad hoc for local use and check the signature. Verify the bundle on an Apple Silicon GUI session with a disposable profile before adopting it for daily use. For sharing beyond local testing, separately do Developer ID signing, notarization and a fresh quarantined install; ad hoc signing does not verify Gatekeeper distribution.
 
-The current bundle loads the live service with the Safari product suffix. The end-to-end playback and authenticated session release gates are still open. The installable browser web app is the daily-use fallback.
+The current bundle loads the live service with the Safari product suffix. End-to-end playback is a separate check. In-app authenticated listening depends on Google accepting the sign-in; the browser’s installable web app is the fallback.
 
 CI can run deterministic tests, build and validate the bundle on ARM64 macOS without contacting YouTube. A WebKit fixture needs a GUI-capable job. Live service results and physical media-key results belong in the Mac smoke record, outside CI.
 
@@ -50,6 +50,19 @@ CI can run deterministic tests, build and validate the bundle on ARM64 macOS wit
 
 1. In a disposable macOS user, launch the packaged app from Finder; confirm a normal Dock entry, a signed-out Home, and usable search. Open the menu while the page has keyboard focus, then resize the window and click/scroll/type inside the page. No source-tree files should be required at runtime.
 2. Play a track through the site with no optional features. Confirm audio, queue another track and advance to it. Check minimize/restore, then close and click the Dock icon; look for the same page, playback position, and queue. Quit and confirm audio ends.
-3. With a consenting Google account owner, sign in using the site’s own flow and any requested verification. Check Library, quit, reopen and check Library again. Record Google’s exact rejection if authentication is refused. Check the default-browser fallback separately.
+3. With a consenting Google account owner, sign in inside the app using **Try another way** if Google offers a passkey. If Google accepts it, check Premium and Library in the app after quitting and relaunching. Verify browser sign-in separately.
 4. Disable networking while a page is open, try a full document navigation or Reload, restore networking and Retry. Confirm recovery does not sign out. An already-buffered track may continue; no app-level offline or stall detection is claimed for site-internal requests.
 5. With other media apps idle, exercise physical play/pause, next and previous and inspect Control Center while focused, backgrounded, and minimized. Check metadata changes on the next track. Record each capability separately.
+
+### Diagnose an account redirect
+
+Use the separate fixture bundle for one manual attempt:
+
+```sh
+./scripts/package.sh --fixture
+"target/fixture-bundle/Youtube Music.app/Contents/MacOS/music-window" --trace-sign-in
+```
+
+Tracing uses a temporary WebKit profile and temporarily allows standard HTTPS main-frame navigation within `google.com` and `youtube.com`, plus `/accounts/SetSID` on Google's published regional Accounts hosts. Other origins, downloads, and popups stay blocked. The trace compares the normal and actual decisions, logs first-party hostnames and fixed route labels, and stops relaxing the policy when Music returns. It omits raw URLs, queries, cookies, headers, and page content. The window shows the current host. Closing the diagnostic app discards the temporary session. The production bundle does not accept this flag.
+
+For a passive trace in the regular profile, quit the running app first, then start the normal bundle with `--trace-account-redirects`. It opens Music Home, uses the ordinary navigation policy, and logs block categories such as plain HTTP, custom scheme, or an external HTTPS destination. It makes no automatic sign-in attempt; if the existing profile is signed in, there is no need to sign in again.

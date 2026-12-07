@@ -77,6 +77,15 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/loading":
             if self.server.release_document.wait(TIMEOUT):
                 self.document("<title>Slow fixture</title>")
+        elif self.path == "/signin-link":
+            self.document(
+                '<title>Sign-in fixture</title><a style="position:fixed;inset:0" '
+                'href="/signin?state=fixture">Sign in</a>'
+            )
+        elif self.path == "/signin?state=fixture":
+            self.redirect("/signin-complete")
+        elif self.path == "/signin-complete":
+            self.document("<title>Signed-in fixture</title>", self.server.seed)
         elif self.path in ("/unsupported", "/unsupported-period"):
             title = (
                 "Your browser is deprecated. Please upgrade."
@@ -127,16 +136,28 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/scrollbars":
             self.document(
                 """
-                <main style="width:200px;height:100px;overflow:scroll">
+                <!doctype html>
+                <style>
+                  html, main { overflow: scroll; scrollbar-width: auto; }
+                  main { width: 200px; height: 100px; }
+                </style>
+                <main>
                   <div style="width:400px;height:600px">Scroll test</div>
                 </main>
+                <div style="height:1600px">Viewport scroll test</div>
                 <script>
                   const box = document.querySelector('main');
+                  const root = document.scrollingElement;
                   box.scrollTop = 120;
                   box.scrollLeft = 80;
-                  const hidden = getComputedStyle(box, '::-webkit-scrollbar').display === 'none';
+                  root.scrollTop = 40;
+                  const hidden = getComputedStyle(root).scrollbarWidth === 'none'
+                      && getComputedStyle(box).scrollbarWidth === 'none'
+                      && window.innerWidth === root.clientWidth
+                      && box.clientWidth === 200 && box.clientHeight === 100;
                   (async () => {
-                    if (!hidden || box.scrollTop !== 120 || box.scrollLeft !== 80) {
+                    if (!hidden || root.scrollTop !== 40 ||
+                        box.scrollTop !== 120 || box.scrollLeft !== 80) {
                       throw new Error('scrollbars');
                     }
                     for (let i = 0; i < 2; i++) {
@@ -447,6 +468,17 @@ def check_scrollbars_and_cache(http):
         raise RuntimeError("Fresh cacheable resource was not reused")
 
 
+def check_in_app_sign_in(http):
+    profile = uuid4()
+    with launch(http.origin + "/signin-link", profile) as app:
+        app.loaded()
+        app.loaded(app.send("media click"))
+        request(http, "/signin?state=fixture")
+        request(http, "/signin-complete")
+        app.quit()
+    check_relaunch(http, profile, http.seed)
+
+
 def check_loading_glass(http):
     http.release_document = Event()
     with launch(http.origin + "/loading", uuid4()) as app:
@@ -491,8 +523,10 @@ def main():
     with server() as http:
         check_scrollbars_and_cache(http)
     with server() as http:
+        check_in_app_sign_in(http)
+    with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
+    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
 
 
 if __name__ == "__main__":
