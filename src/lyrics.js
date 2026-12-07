@@ -89,7 +89,8 @@
 
   const paint = () => {
     const media = video();
-    if (!media || !rendered.length) return;
+    // Unsynced lyrics carry -1 timestamps; there is nothing to follow.
+    if (!media || !rendered.length || rendered[0].at < 0) return;
     const now = media.currentTime;
     let index = -1;
     for (let i = 0; i < rendered.length && rendered[i].at <= now + 0.15; i++) index = i;
@@ -142,7 +143,7 @@
           const node = document.createElement('p');
           node.className = 'line';
           node.textContent = line.text;
-          node.onclick = () => seek(line.at);
+          if (line.at >= 0) node.onclick = () => seek(line.at);
           lines.append(node);
         });
       }

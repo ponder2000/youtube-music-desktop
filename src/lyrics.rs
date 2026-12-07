@@ -81,45 +81,82 @@ pub fn find(base: &str, track: &Track) -> Result<Vec<Line>, String> {
         .timeout_global(Some(Duration::from_secs(8)))
         .build()
         .into();
-    let mut url = format!("{base}/api/search?track_name={}", urlencode(&track.title));
+
+    // YouTube Music reports multiple artists for many tracks; widen the search
+    // rather than give up when the first query has no duration-compatible match.
+    let mut queries = vec![format!(
+        "track_name={}&artist_name={}",
+        urlencode(&track.title),
+        urlencode(&track.artist)
+    )];
+    queries.push(format!("track_name={}", urlencode(&track.title)));
     if !track.artist.is_empty() {
-        url.push_str(&format!("&artist_name={}", urlencode(&track.artist)));
+        queries.push(format!(
+            "q={}",
+            urlencode(&format!("{} {}", track.title, track.artist))
+        ));
     }
-    let body = agent
-        .get(&url)
-        .header("User-Agent", USER_AGENT)
-        .call()
-        .map_err(|error| format!("Lyrics request failed: {error}"))?
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| format!("Lyrics response failed: {error}"))?;
-    let records: Value =
-        serde_json::from_str(&body).map_err(|_| "Lyrics response was not JSON.".to_string())?;
-    select(&records, track.duration)
+    let mut bodies = Vec::new();
+    for query in queries {
+        let url = format!("{base}/api/search?{query}");
+        let body = agent
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .map_err(|error| format!("Lyrics request failed: {error}"))?
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| format!("Lyrics response failed: {error}"))?;
+        let records: Value = match serde_json::from_str(&body) {
+            Ok(records) => records,
+            Err(_) => continue,
+        };
+        if let Some(lines) = pick(&records, track.duration, true) {
+            return Ok(lines);
+        }
+        bodies.push(records);
+    }
+    for records in &bodies {
+        if let Some(lines) = pick(records, track.duration, false) {
+            return Ok(lines);
+        }
+    }
+    Err("No lyrics found for this track.".into())
 }
 
-fn select(records: &Value, duration: f64) -> Result<Vec<Line>, String> {
-    let records = records
-        .as_array()
-        .ok_or_else(|| "Lyrics response was not a list.".to_string())?;
-    let close = |record: &Value| {
+/// `synced` prefers timed lines; otherwise plain text is split so something can be shown.
+fn pick(records: &Value, duration: f64, synced: bool) -> Option<Vec<Line>> {
+    let records = records.as_array()?;
+    let distance = |record: &Value| {
         let candidate = record
             .get("duration")
             .and_then(Value::as_f64)
             .unwrap_or_default();
-        duration <= 0. || candidate <= 0. || (candidate - duration).abs() <= 5.
+        if duration <= 0. || candidate <= 0. {
+            0.
+        } else {
+            (candidate - duration).abs()
+        }
     };
-    let synced = records
-        .iter()
-        .filter(|record| close(record))
-        .filter_map(|record| {
+    let mut ranked: Vec<&Value> = records.iter().collect();
+    ranked.sort_by(|left, right| distance(left).total_cmp(&distance(right)));
+    ranked.into_iter().find_map(|record| {
+        let lines = if synced {
+            parse_lrc(record.get("syncedLyrics")?.as_str()?)
+        } else {
             record
-                .get("syncedLyrics")
-                .and_then(Value::as_str)
-                .map(parse_lrc)
-        })
-        .find(|lines| !lines.is_empty());
-    synced.ok_or_else(|| "No synced lyrics found for this track.".into())
+                .get("plainLyrics")?
+                .as_str()?
+                .lines()
+                .map(|text| Line {
+                    at: -1.,
+                    text: text.trim().to_owned(),
+                })
+                .filter(|line| !line.text.is_empty())
+                .collect::<Vec<_>>()
+        };
+        (!lines.is_empty() && distance(record) <= 30.).then_some(lines)
+    })
 }
 
 fn urlencode(input: &str) -> String {
@@ -176,9 +213,9 @@ mod tests {
             { "duration": 10., "syncedLyrics": null },
             { "duration": 12., "syncedLyrics": "[00:01.00]right" }
         ]);
-        assert_eq!(select(&records, 11.5).unwrap()[0].text, "right");
-        assert!(select(&records, 90.).is_ok());
-        assert!(select(&serde_json::json!([]), 10.).is_err());
+        assert_eq!(pick(&records, 11.5, true).unwrap()[0].text, "right");
+        assert_eq!(pick(&records, 90., true).unwrap()[0].text, "wrong length");
+        assert!(pick(&serde_json::json!([]), 10., true).is_none());
     }
 
     #[test]
@@ -190,6 +227,25 @@ mod tests {
             ..Track::default()
         };
         assert!(!find("https://lrclib.net", &track).unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "contacts lrclib.net"]
+    fn live_lookup_matches_the_reported_track() {
+        for duration in [157., 0.] {
+            let track = Track {
+                title: "Yeh Fitoor Mera".into(),
+                artist: "Arijit Singh".into(),
+                duration,
+                ..Track::default()
+            };
+            let found = find("https://lrclib.net", &track);
+            println!(
+                "duration={duration} -> {:?}",
+                found.as_ref().map(|l| (l.len(), l.first()))
+            );
+            assert!(found.is_ok_and(|lines| !lines.is_empty()));
+        }
     }
 
     #[test]

@@ -57,7 +57,7 @@ Password-based sign-in has been verified in the app. Passkeys and other sign-in 
 
 **View → Show Lyrics** (⌘L) opens a glass panel over the player. Lyrics come from [LRCLIB](https://lrclib.net), a free, open lyrics database, and follow the song line by line; clicking a line seeks to it. Only the track title and artist leave your Mac. Requests identify the app as `Youtube Music Desktop` with this repository’s URL, as LRCLIB asks.
 
-Word-level sync, translations, romanization, and custom themes are not included yet. A track without line-synced lyrics shows a short note instead. The panel is an app feature, not part of YouTube Music; song lyrics remain the property of their rights holders.
+The lookup tries the reported artist, then the title alone, then a free-text search, and accepts the closest duration. If only plain text exists, it is shown without highlighting or seeking. Word-level sync, translations, romanization, and custom themes are not included yet. The panel is an app feature, not part of YouTube Music; song lyrics remain the property of their rights holders.
 
 ## Build from source
 
