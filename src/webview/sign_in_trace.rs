@@ -3,7 +3,7 @@ use std::cell::Cell;
 use url::Url;
 
 use crate::model::{
-    Decision, NavigationKind, Policy, is_google_com, is_regional_google_account,
+    Decision, NavigationKind, Policy, is_google_com, is_regional_google_account, is_youtube_com,
     valid_web_navigation,
 };
 
@@ -119,8 +119,7 @@ fn first_party_url(target: &str) -> Result<Url, &'static str> {
         return Err("trailing-dot");
     }
     if is_google_com(host)
-        || host == "youtube.com"
-        || host.ends_with(".youtube.com")
+        || is_youtube_com(host)
         || (is_regional_google_account(host) && url.path() == "/accounts/SetSID")
     {
         Ok(url)

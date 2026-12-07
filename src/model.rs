@@ -85,12 +85,20 @@ impl Policy {
 
         let host = url.host_str().unwrap_or_default();
         let bare_host = host.trim_end_matches('.');
+        let standard_https = self.home.scheme() == "https"
+            && url.scheme() == "https"
+            && url.port().is_none()
+            && host == bare_host;
+        if signing_in && is_youtube_com(bare_host) {
+            return if standard_https {
+                Decision::Allow
+            } else {
+                Decision::Block
+            };
+        }
         if bare_host == "accounts.youtube.com" || is_regional_google_account(bare_host) {
             return if signing_in
-                && self.home.scheme() == "https"
-                && url.scheme() == "https"
-                && url.port().is_none()
-                && !host.ends_with('.')
+                && standard_https
                 && kind == (NavigationKind::MainFrame { user_link: false })
                 && url.path() == "/accounts/SetSID"
             {
@@ -99,11 +107,8 @@ impl Policy {
                 Decision::Block
             };
         }
-        if host.trim_end_matches('.') == "www.youtube.com" && url.path() == "/signin" {
-            return if self.home.scheme() == "https"
-                && url.scheme() == "https"
-                && url.port().is_none()
-                && host == "www.youtube.com"
+        if bare_host == "www.youtube.com" && url.path() == "/signin" {
+            return if standard_https
                 && kind == (NavigationKind::MainFrame { user_link: false })
                 && url
                     .query_pairs()
@@ -117,11 +122,7 @@ impl Policy {
         let first_party = is_google_com(bare_host)
             || matches!(bare_host, "music.youtube.com" | "consent.youtube.com");
         if first_party {
-            return if self.home.scheme() == "https"
-                && url.scheme() == "https"
-                && url.port().is_none()
-                && !host.ends_with('.')
-            {
+            return if standard_https {
                 Decision::Allow
             } else {
                 Decision::Block
@@ -150,6 +151,10 @@ impl Policy {
 
 pub(crate) fn is_google_com(host: &str) -> bool {
     host == "google.com" || host.ends_with(".google.com")
+}
+
+pub(crate) fn is_youtube_com(host: &str) -> bool {
+    host == "youtube.com" || host.ends_with(".youtube.com")
 }
 
 pub(crate) fn is_regional_google_account(host: &str) -> bool {
@@ -426,11 +431,11 @@ mod tests {
     }
 
     #[test]
-    fn observed_account_handoffs_require_an_active_sign_in_and_a_redirect() {
+    fn youtube_follow_up_pages_are_allowed_only_during_sign_in() {
         let policy = Policy::production();
         for target in [
+            "https://www.youtube.com/",
             "https://accounts.youtube.com/accounts/SetSID?state=test",
-            "https://accounts.google.co.in/accounts/SetSID?state=test",
         ] {
             assert_eq!(policy.decide(target, REDIRECT), Decision::Block);
             assert_eq!(
@@ -439,14 +444,28 @@ mod tests {
             );
             assert_eq!(
                 policy.decide_in_sign_in(target, CLICK, true),
+                Decision::Allow
+            );
+            assert_eq!(
+                policy.decide_in_sign_in(target, NavigationKind::Popup, true),
                 Decision::Block
             );
         }
+        let regional = "https://accounts.google.co.in/accounts/SetSID?state=test";
+        assert_eq!(policy.decide(regional, REDIRECT), Decision::Block);
+        assert_eq!(
+            policy.decide_in_sign_in(regional, REDIRECT, true),
+            Decision::Allow
+        );
+        assert_eq!(
+            policy.decide_in_sign_in(regional, CLICK, true),
+            Decision::Block
+        );
         for target in [
             "https://myaccount.google.com:444/",
-            "https://accounts.youtube.com/other",
             "https://accounts.youtube.com.evil.example/accounts/SetSID",
             "http://accounts.youtube.com/accounts/SetSID",
+            "https://www.youtube.com:444/",
             "https://accounts.google.co.in/other",
             "https://accounts.google.co.in.fake.example/accounts/SetSID",
             "https://accounts.google.co.in:444/accounts/SetSID",
