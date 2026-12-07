@@ -32,6 +32,9 @@ use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtM
 
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
+mod sign_in_trace;
+use sign_in_trace::SignInTrace;
+
 pub struct Browser {
     entity: Entity<WebView>,
     native: Retained<WKWebView>,
@@ -81,8 +84,12 @@ impl Browser {
         cx: &mut App,
         profile: Option<[u8; 16]>,
         policy: Policy,
+        trace_sign_in: bool,
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
+        if trace_sign_in && profile.is_some() {
+            return Err("Sign-in tracing requires an isolated profile".into());
+        }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
@@ -98,7 +105,7 @@ impl Browser {
         };
         #[cfg(feature = "fixture")]
         let fixture = policy.home().scheme() == "http";
-        let delegate = NavigationDelegate::new(mtm, policy, sender);
+        let delegate = NavigationDelegate::new(mtm, policy, trace_sign_in, sender);
         let popup_delegate = delegate.clone();
         let builder = WebViewBuilder::new()
             .with_autoplay(false)
@@ -350,6 +357,7 @@ struct Navigations {
 
 struct DelegateState {
     policy: Policy,
+    sign_in_trace: SignInTrace,
     sender: Sender<BrowserEvent>,
     generation: Cell<u64>,
     navigations: RefCell<Navigations>,
@@ -375,7 +383,11 @@ define_class!(
         fn committed(&self, view: &WKWebView, navigation: Option<&WKNavigation>) {
             if let Some(navigation) = navigation {
                 let id = self.track(navigation, Some(false));
-                self.send(Event::Committed(id, current_url(view)));
+                let url = current_url(view);
+                self.ivars()
+                    .sign_in_trace
+                    .committed(&self.ivars().policy, url.as_ref());
+                self.send(Event::Committed(id, url));
             }
         }
 
@@ -445,13 +457,25 @@ define_class!(
                 ),
                 Some(_) => (NavigationKind::Subframe, false),
             };
-            let url = unsafe { action.request().URL() }.and_then(|url| url.absoluteString());
-            let decision = match url {
-                Some(url) if !unsafe { action.shouldPerformDownload() } => {
-                    self.ivars().policy.decide(&url.to_string(), kind)
-                }
+            let url = unsafe { action.request().URL() }
+                .and_then(|url| url.absoluteString())
+                .map(|url| url.to_string());
+            let download = unsafe { action.shouldPerformDownload() };
+            let normal = match url.as_deref() {
+                Some(url) if !download => self.ivars().policy.decide(url, kind),
                 _ => Decision::Block,
             };
+            let decision = self.ivars().sign_in_trace.check(
+                if download {
+                    "action-download"
+                } else {
+                    "action"
+                },
+                kind,
+                url.as_deref(),
+                normal,
+                !download,
+            );
             let webkit_policy = match decision {
                 _ if kind == NavigationKind::Popup => {
                     self.send(Event::PopupBlocked { user_link: link });
@@ -501,23 +525,34 @@ define_class!(
             {
                 self.send(Event::ResponseStatus(status));
             }
+            let showable = unsafe { navigation_response.canShowMIMEType() };
             let decision = if main {
-                response
+                let url = response
                     .URL()
                     .and_then(|url| url.absoluteString())
-                    .map_or(Decision::Block, |url| {
-                        self.ivars().policy.decide(
-                            &url.to_string(),
-                            NavigationKind::MainFrame { user_link: false },
-                        )
-                    })
+                    .map(|url| url.to_string());
+                let kind = NavigationKind::MainFrame { user_link: false };
+                let safe = !attachment && showable;
+                let normal = if safe {
+                    url.as_deref()
+                        .map_or(Decision::Block, |url| self.ivars().policy.decide(url, kind))
+                } else {
+                    Decision::Block
+                };
+                let stage = if attachment {
+                    "response-attachment"
+                } else if !showable {
+                    "response-unshowable"
+                } else {
+                    "response"
+                };
+                self.ivars()
+                    .sign_in_trace
+                    .check(stage, kind, url.as_deref(), normal, safe)
             } else {
                 Decision::Allow
             };
-            let policy = if decision == Decision::Allow
-                && !attachment
-                && unsafe { navigation_response.canShowMIMEType() }
-            {
+            let policy = if decision == Decision::Allow && !attachment && showable {
                 WKNavigationResponsePolicy::Allow
             } else {
                 if main {
@@ -531,9 +566,15 @@ define_class!(
 );
 
 impl NavigationDelegate {
-    fn new(mtm: MainThreadMarker, policy: Policy, sender: Sender<BrowserEvent>) -> Retained<Self> {
+    fn new(
+        mtm: MainThreadMarker,
+        policy: Policy,
+        trace_sign_in: bool,
+        sender: Sender<BrowserEvent>,
+    ) -> Retained<Self> {
         let delegate = mtm.alloc::<Self>().set_ivars(DelegateState {
             policy,
+            sign_in_trace: SignInTrace::new(trace_sign_in),
             sender,
             generation: Cell::new(0),
             navigations: RefCell::default(),
@@ -586,10 +627,12 @@ impl NavigationDelegate {
     }
 
     fn failed(&self, navigation: Option<&WKNavigation>, error: &NSError) {
+        let failure = failure_kind(error);
+        self.ivars().sign_in_trace.failure(failure, error.code());
         if let Some(navigation) = navigation {
             self.send(Event::Failed(
                 self.track(navigation, Some(false)),
-                failure_kind(error),
+                failure,
                 failing_url(error),
             ));
         }

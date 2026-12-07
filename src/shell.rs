@@ -53,6 +53,7 @@ actions!(
 enum Mode {
     Normal,
     Smoke,
+    SignInTrace,
     #[cfg(feature = "fixture")]
     Fixture,
 }
@@ -78,6 +79,12 @@ impl Launch {
                 policy: Policy::production(),
             }),
             #[cfg(feature = "fixture")]
+            [flag] if flag == "--trace-sign-in" => Ok(Self {
+                mode: Mode::SignInTrace,
+                profile: None,
+                policy: Policy::production(),
+            }),
+            #[cfg(feature = "fixture")]
             [flag, url, uuid] if flag == "--fixture" => {
                 let url = url.to_str().ok_or("invalid fixture URL")?;
                 let policy = fixture_policy(url)?;
@@ -95,7 +102,7 @@ impl Launch {
             }
             _ => {
                 #[cfg(feature = "fixture")]
-                return Err("usage: music-window [--smoke | --fixture URL UUID]");
+                return Err("usage: music-window [--smoke | --trace-sign-in | --fixture URL UUID]");
                 #[cfg(not(feature = "fixture"))]
                 return Err("usage: music-window [--smoke]");
             }
@@ -134,6 +141,7 @@ struct Shell {
     removing_data: bool,
     data_status: Option<&'static str>,
     loader: Option<glass::GlassLoader>,
+    trace_host: Option<String>,
 }
 
 impl Shell {
@@ -151,6 +159,7 @@ impl Shell {
             removing_data: false,
             data_status: None,
             loader: None,
+            trace_host: None,
         };
         shell.build(window, cx);
         shell
@@ -173,6 +182,7 @@ impl Shell {
             cx,
             self.launch.profile,
             self.launch.policy.clone(),
+            self.launch.mode == Mode::SignInTrace,
             sender,
         ) else {
             self.fail("Web view couldn’t start.");
@@ -232,7 +242,13 @@ impl Shell {
                         shell.report("webview scrollbar rule unavailable");
                     }
                     shell.attached = true;
-                    shell.navigate(Some(shell.launch.policy.home().clone()), cx);
+                    let start = if shell.launch.mode == Mode::SignInTrace {
+                        shell.report("sign-in trace: temporary profile; relaxed Google and YouTube HTTPS navigation");
+                        Url::parse(SIGN_IN).expect("valid Music sign-in URL")
+                    } else {
+                        shell.launch.policy.home().clone()
+                    };
+                    shell.navigate(Some(start), cx);
                 }
             });
         })
@@ -322,6 +338,9 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
+                if self.launch.mode == Mode::SignInTrace {
+                    self.trace_host = url.as_ref().and_then(Url::host_str).map(str::to_owned);
+                }
                 if url
                     .as_ref()
                     .is_some_and(|url| url.host_str() == Some("accounts.google.com"))
@@ -557,6 +576,14 @@ impl Render for Shell {
             .bg(rgb(0x171820))
             .text_color(rgb(0xf0f0f4))
             .p(px(5.))
+            .children((self.launch.mode == Mode::SignInTrace).then(|| {
+                let host = self.trace_host.as_deref().unwrap_or("not yet loaded");
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .child(format!("Temporary sign-in trace · Current host: {host}"))
+            }))
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 let rim = px(6.);
                 let size = window.viewport_size();

@@ -53,3 +53,14 @@ CI can run deterministic tests, build and validate the bundle on ARM64 macOS wit
 3. With a consenting Google account owner, sign in inside the app using **Try another way** if Google offers a passkey. If Google accepts it, check Premium and Library in the app after quitting and relaunching. Verify browser sign-in separately.
 4. Disable networking while a page is open, try a full document navigation or Reload, restore networking and Retry. Confirm recovery does not sign out. An already-buffered track may continue; no app-level offline or stall detection is claimed for site-internal requests.
 5. With other media apps idle, exercise physical play/pause, next and previous and inspect Control Center while focused, backgrounded, and minimized. Check metadata changes on the next track. Record each capability separately.
+
+### Diagnose an account redirect
+
+Use the separate fixture bundle for one manual attempt:
+
+```sh
+./scripts/package.sh --fixture
+"target/fixture-bundle/Youtube Music.app/Contents/MacOS/music-window" --trace-sign-in
+```
+
+Tracing uses a temporary WebKit profile and temporarily allows standard HTTPS main-frame navigation within `google.com` and `youtube.com`, without path restrictions. Other origins, downloads, and popups stay blocked. The trace compares the normal and actual decisions, logs first-party hostnames and fixed route labels, and stops relaxing the policy when Music returns. It omits raw URLs, queries, cookies, headers, and page content. The window shows the current host. Closing the diagnostic app discards the temporary session. The production bundle does not accept this flag.

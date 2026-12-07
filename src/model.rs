@@ -61,13 +61,7 @@ impl Policy {
         {
             return Decision::Allow;
         }
-        if !matches!(url.scheme(), "http" | "https")
-            || !has_no_credentials(&url)
-            || !target.split_once("://").is_some_and(|(_, rest)| {
-                let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-                !authority.is_empty() && !authority.contains(['@', '\\'])
-            })
-        {
+        if !valid_web_navigation(target, &url) {
             return Decision::Block;
         }
         if kind == NavigationKind::Subframe {
@@ -133,6 +127,15 @@ impl Policy {
             && has_no_credentials(url)
             && url.origin() == self.home.origin()
     }
+}
+
+pub(crate) fn valid_web_navigation(target: &str, url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && has_no_credentials(url)
+        && target.split_once("://").is_some_and(|(_, rest)| {
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.is_empty() && !authority.contains(['@', '\\'])
+        })
 }
 
 fn has_no_credentials(url: &Url) -> bool {
