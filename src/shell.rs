@@ -243,31 +243,16 @@ impl Shell {
             self.report("native custom frame attached");
         }
         self.report("webview attached");
-        let view = browser.entity().entity_id();
-        let appearance = browser.hide_scrollbars(&self.launch.policy);
-        cx.spawn(async move |shell, cx| {
-            let installed = appearance.recv().await.unwrap_or(false);
-            let _ = shell.update(cx, |shell, cx| {
-                if shell
-                    .browser
-                    .as_ref()
-                    .is_some_and(|browser| browser.entity().entity_id() == view)
-                {
-                    if !installed {
-                        shell.report("webview scrollbar rule unavailable");
-                    }
-                    shell.attached = true;
-                    let start = if shell.launch.mode == Mode::SignInTrace {
-                        shell.report("sign-in trace: temporary profile; relaxed Google and YouTube HTTPS navigation");
-                        Url::parse(SIGN_IN).expect("valid Music sign-in URL")
-                    } else {
-                        shell.launch.policy.home().clone()
-                    };
-                    shell.navigate(Some(start), cx);
-                }
-            });
-        })
-        .detach();
+        self.attached = true;
+        let start = if self.launch.mode == Mode::SignInTrace {
+            self.report(
+                "sign-in trace: temporary profile; relaxed Google and YouTube HTTPS navigation",
+            );
+            Url::parse(SIGN_IN).expect("valid Music sign-in URL")
+        } else {
+            self.launch.policy.home().clone()
+        };
+        self.navigate(Some(start), cx);
     }
 
     fn fail(&mut self, message: &'static str) {

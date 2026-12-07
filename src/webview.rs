@@ -21,11 +21,11 @@ use objc2_foundation::{
     NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
-    WKContentRuleList, WKContentRuleListStore, WKNavigation, WKNavigationAction,
-    WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationResponse,
-    WKNavigationResponsePolicy, WKNavigationType, WKWebView, WKWebViewConfiguration,
-    WKWebsiteDataStore, WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache,
-    WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
+    WKContentWorld, WKNavigation, WKNavigationAction, WKNavigationActionPolicy,
+    WKNavigationDelegate, WKNavigationResponse, WKNavigationResponsePolicy, WKNavigationType,
+    WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore,
+    WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeMemoryCache,
+    WKWebsiteDataTypeOfflineWebApplicationCache,
 };
 use url::Url;
 use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtMacOS};
@@ -92,6 +92,7 @@ impl Browser {
             return Err("Sign-in tracing requires an isolated profile".into());
         }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
+        let style_scrollbars = profile.is_some();
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let store = match profile {
@@ -102,6 +103,30 @@ impl Browser {
             };
             config.setWebsiteDataStore(&store);
             config.setApplicationNameForUserAgent(Some(&safari_product_tokens()));
+            if style_scrollbars {
+                let origin = policy.home().origin().ascii_serialization();
+                // Hiding only the WebKit pseudo-element can leave a native scrollbar gutter.
+                let source = NSString::from_str(&format!(
+                    r#"(() => {{
+                        if (location.origin !== "{origin}") return;
+                        const sheet = new CSSStyleSheet();
+                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; }}
+                            *::-webkit-scrollbar {{ display: none !important; }}`);
+                        document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+                    }})();"#
+                ));
+                let world =
+                    WKContentWorld::worldWithName(ns_string!("Music Window Appearance"), mtm);
+                let script =
+                    WKUserScript::initWithSource_injectionTime_forMainFrameOnly_inContentWorld(
+                        mtm.alloc(),
+                        &source,
+                        WKUserScriptInjectionTime::AtDocumentStart,
+                        true,
+                        &world,
+                    );
+                config.userContentController().addUserScript(&script);
+            }
             config
         };
         #[cfg(feature = "fixture")]
@@ -145,7 +170,7 @@ impl Browser {
             if !valid_store {
                 return Err("WebKit did not use the requested website data store".into());
             }
-            if !view.raw().manager().userScripts().is_empty() {
+            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) {
                 return Err("WebKit unexpectedly contains user scripts".into());
             }
             #[cfg(feature = "fixture")]
@@ -186,39 +211,6 @@ impl Browser {
                     &NSDate::distantPast(),
                     &done,
                 );
-        }
-        receive
-    }
-
-    pub fn hide_scrollbars(&self, policy: &Policy) -> async_channel::Receiver<bool> {
-        let (send, receive) = async_channel::bounded(1);
-        let Some(store) = (unsafe { WKContentRuleListStore::defaultStore(self.native.mtm()) })
-        else {
-            return receive;
-        };
-        let (identifier, filter) = if policy.home().scheme() == "https" {
-            ("MusicWindowScrollbars", r"^https://music\\.youtube\\.com/")
-        } else {
-            ("MusicWindowFixtureScrollbars", r"^http://127\\.0\\.0\\.1:")
-        };
-        // A CSS-only content rule hides the scrollbar chrome without changing scrolling.
-        let rules = NSString::from_str(&format!(
-            r#"[{{"trigger":{{"url-filter":"{filter}","resource-type":["document"],"load-context":["top-frame"]}},"action":{{"type":"css-display-none","selector":"*::-webkit-scrollbar"}}}}]"#
-        ));
-        let controller = unsafe { self.native.configuration().userContentController() };
-        let done = RcBlock::new(move |rule: *mut WKContentRuleList, _: *mut NSError| {
-            let installed = unsafe { rule.as_ref() }.is_some_and(|rule| {
-                unsafe { controller.addContentRuleList(rule) };
-                true
-            });
-            let _ = send.try_send(installed);
-        });
-        unsafe {
-            store.compileContentRuleListForIdentifier_encodedContentRuleList_completionHandler(
-                Some(&NSString::from_str(identifier)),
-                Some(&rules),
-                Some(&done),
-            );
         }
         receive
     }

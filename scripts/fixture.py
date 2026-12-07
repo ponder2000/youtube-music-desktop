@@ -136,16 +136,28 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/scrollbars":
             self.document(
                 """
-                <main style="width:200px;height:100px;overflow:scroll">
+                <!doctype html>
+                <style>
+                  html, main { overflow: scroll; scrollbar-width: auto; }
+                  main { width: 200px; height: 100px; }
+                </style>
+                <main>
                   <div style="width:400px;height:600px">Scroll test</div>
                 </main>
+                <div style="height:1600px">Viewport scroll test</div>
                 <script>
                   const box = document.querySelector('main');
+                  const root = document.scrollingElement;
                   box.scrollTop = 120;
                   box.scrollLeft = 80;
-                  const hidden = getComputedStyle(box, '::-webkit-scrollbar').display === 'none';
+                  root.scrollTop = 40;
+                  const hidden = getComputedStyle(root).scrollbarWidth === 'none'
+                      && getComputedStyle(box).scrollbarWidth === 'none'
+                      && window.innerWidth === root.clientWidth
+                      && box.clientWidth === 200 && box.clientHeight === 100;
                   (async () => {
-                    if (!hidden || box.scrollTop !== 120 || box.scrollLeft !== 80) {
+                    if (!hidden || root.scrollTop !== 40 ||
+                        box.scrollTop !== 120 || box.scrollLeft !== 80) {
                       throw new Error('scrollbars');
                     }
                     for (let i = 0; i < 2; i++) {
