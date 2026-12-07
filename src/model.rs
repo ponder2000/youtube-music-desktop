@@ -48,6 +48,15 @@ impl Policy {
     }
 
     pub fn decide(&self, target: &str, kind: NavigationKind) -> Decision {
+        self.decide_in_sign_in(target, kind, false)
+    }
+
+    pub(crate) fn decide_in_sign_in(
+        &self,
+        target: &str,
+        kind: NavigationKind,
+        signing_in: bool,
+    ) -> Decision {
         if target.trim() != target || target.chars().any(char::is_control) {
             return Decision::Block;
         }
@@ -75,6 +84,21 @@ impl Policy {
         }
 
         let host = url.host_str().unwrap_or_default();
+        let bare_host = host.trim_end_matches('.');
+        if bare_host == "accounts.youtube.com" || is_regional_google_account(bare_host) {
+            return if signing_in
+                && self.home.scheme() == "https"
+                && url.scheme() == "https"
+                && url.port().is_none()
+                && !host.ends_with('.')
+                && kind == (NavigationKind::MainFrame { user_link: false })
+                && url.path() == "/accounts/SetSID"
+            {
+                Decision::Allow
+            } else {
+                Decision::Block
+            };
+        }
         if host.trim_end_matches('.') == "www.youtube.com" && url.path() == "/signin" {
             return if self.home.scheme() == "https"
                 && url.scheme() == "https"
@@ -90,13 +114,8 @@ impl Policy {
                 Decision::Block
             };
         }
-        let first_party = matches!(
-            host.trim_end_matches('.'),
-            "music.youtube.com"
-                | "accounts.google.com"
-                | "consent.youtube.com"
-                | "consent.google.com"
-        );
+        let first_party = is_google_com(bare_host)
+            || matches!(bare_host, "music.youtube.com" | "consent.youtube.com");
         if first_party {
             return if self.home.scheme() == "https"
                 && url.scheme() == "https"
@@ -127,6 +146,19 @@ impl Policy {
             && has_no_credentials(url)
             && url.origin() == self.home.origin()
     }
+}
+
+pub(crate) fn is_google_com(host: &str) -> bool {
+    host == "google.com" || host.ends_with(".google.com")
+}
+
+pub(crate) fn is_regional_google_account(host: &str) -> bool {
+    // Google's published ownership list: https://www.google.com/supported_domains
+    host.strip_prefix("accounts").is_some_and(|suffix| {
+        include_str!("google-regional-domains.txt")
+            .split_ascii_whitespace()
+            .any(|domain| domain == suffix)
+    })
 }
 
 pub(crate) fn valid_web_navigation(target: &str, url: &Url) -> bool {
@@ -323,6 +355,8 @@ mod tests {
             SIGN_IN,
             "https://music.youtube.com:443/watch?v=1",
             "https://accounts.google.com/signin",
+            "https://myaccount.google.com/",
+            "https://security.google.com/",
             "https://consent.youtube.com/",
             "https://consent.google.com/",
         ] {
@@ -340,6 +374,13 @@ mod tests {
             "file:///etc/hosts",
         ] {
             assert_eq!(policy.decide(target, CLICK), Decision::Block, "{target}");
+        }
+        for target in [
+            "https://security.google.com:444/",
+            "https://myaccount.google.com.example.org/",
+            "https://notgoogle.com/",
+        ] {
+            assert_eq!(policy.decide(target, REDIRECT), Decision::Block, "{target}");
         }
         let external = "https://music.youtube.com.example.com/link";
         assert_eq!(policy.decide(external, REDIRECT), Decision::Block);
@@ -381,6 +422,39 @@ mod tests {
             "https://www.youtube.com.evil.example/signin?action_handle_signin=true",
         ] {
             assert_eq!(policy.decide(target, REDIRECT), Decision::Block);
+        }
+    }
+
+    #[test]
+    fn observed_account_handoffs_require_an_active_sign_in_and_a_redirect() {
+        let policy = Policy::production();
+        for target in [
+            "https://accounts.youtube.com/accounts/SetSID?state=test",
+            "https://accounts.google.co.in/accounts/SetSID?state=test",
+        ] {
+            assert_eq!(policy.decide(target, REDIRECT), Decision::Block);
+            assert_eq!(
+                policy.decide_in_sign_in(target, REDIRECT, true),
+                Decision::Allow
+            );
+            assert_eq!(
+                policy.decide_in_sign_in(target, CLICK, true),
+                Decision::Block
+            );
+        }
+        for target in [
+            "https://myaccount.google.com:444/",
+            "https://accounts.youtube.com/other",
+            "https://accounts.youtube.com.evil.example/accounts/SetSID",
+            "http://accounts.youtube.com/accounts/SetSID",
+            "https://accounts.google.co.in/other",
+            "https://accounts.google.co.in.fake.example/accounts/SetSID",
+            "https://accounts.google.co.in:444/accounts/SetSID",
+        ] {
+            assert_eq!(
+                policy.decide_in_sign_in(target, REDIRECT, true),
+                Decision::Block
+            );
         }
     }
 

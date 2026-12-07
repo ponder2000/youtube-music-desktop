@@ -33,6 +33,7 @@ use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtM
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
 mod sign_in_trace;
+pub use sign_in_trace::AccountTrace;
 use sign_in_trace::SignInTrace;
 
 pub struct Browser {
@@ -84,10 +85,10 @@ impl Browser {
         cx: &mut App,
         profile: Option<[u8; 16]>,
         policy: Policy,
-        trace_sign_in: bool,
+        trace_sign_in: AccountTrace,
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
-        if trace_sign_in && profile.is_some() {
+        if trace_sign_in == AccountTrace::Isolated && profile.is_some() {
             return Err("Sign-in tracing requires an isolated profile".into());
         }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
@@ -357,6 +358,7 @@ struct Navigations {
 
 struct DelegateState {
     policy: Policy,
+    signing_in: Cell<bool>,
     sign_in_trace: SignInTrace,
     sender: Sender<BrowserEvent>,
     generation: Cell<u64>,
@@ -384,6 +386,16 @@ define_class!(
             if let Some(navigation) = navigation {
                 let id = self.track(navigation, Some(false));
                 let url = current_url(view);
+                let state = self.ivars();
+                if let Some(url) = &url {
+                    if url.host_str() == Some("accounts.google.com") {
+                        state.signing_in.set(true);
+                    } else if state.policy.is_site(url)
+                        && !matches!(url.path(), "/signin" | "/signin/")
+                    {
+                        state.signing_in.set(false);
+                    }
+                }
                 self.ivars()
                     .sign_in_trace
                     .committed(&self.ivars().policy, url.as_ref());
@@ -420,6 +432,7 @@ define_class!(
 
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn terminated(&self, _: &WKWebView) {
+            self.ivars().signing_in.set(false);
             for entry in self
                 .ivars()
                 .navigations
@@ -462,7 +475,11 @@ define_class!(
                 .map(|url| url.to_string());
             let download = unsafe { action.shouldPerformDownload() };
             let normal = match url.as_deref() {
-                Some(url) if !download => self.ivars().policy.decide(url, kind),
+                Some(url) if !download => {
+                    self.ivars()
+                        .policy
+                        .decide_in_sign_in(url, kind, self.ivars().signing_in.get())
+                }
                 _ => Decision::Block,
             };
             let decision = self.ivars().sign_in_trace.check(
@@ -534,8 +551,13 @@ define_class!(
                 let kind = NavigationKind::MainFrame { user_link: false };
                 let safe = !attachment && showable;
                 let normal = if safe {
-                    url.as_deref()
-                        .map_or(Decision::Block, |url| self.ivars().policy.decide(url, kind))
+                    url.as_deref().map_or(Decision::Block, |url| {
+                        self.ivars().policy.decide_in_sign_in(
+                            url,
+                            kind,
+                            self.ivars().signing_in.get(),
+                        )
+                    })
                 } else {
                     Decision::Block
                 };
@@ -569,11 +591,12 @@ impl NavigationDelegate {
     fn new(
         mtm: MainThreadMarker,
         policy: Policy,
-        trace_sign_in: bool,
+        trace_sign_in: AccountTrace,
         sender: Sender<BrowserEvent>,
     ) -> Retained<Self> {
         let delegate = mtm.alloc::<Self>().set_ivars(DelegateState {
             policy,
+            signing_in: Cell::new(false),
             sign_in_trace: SignInTrace::new(trace_sign_in),
             sender,
             generation: Cell::new(0),

@@ -16,7 +16,7 @@ use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
     model::{BrowserEvent, Event, Failure, Model, Phase, Policy, SIGN_IN},
-    webview::Browser,
+    webview::{AccountTrace, Browser},
 };
 
 const APP_NAME: &str = "Youtube Music";
@@ -54,6 +54,7 @@ enum Mode {
     Normal,
     Smoke,
     SignInTrace,
+    AccountRedirectTrace,
     #[cfg(feature = "fixture")]
     Fixture,
 }
@@ -76,6 +77,11 @@ impl Launch {
             [flag] if flag == "--smoke" => Ok(Self {
                 mode: Mode::Smoke,
                 profile: None,
+                policy: Policy::production(),
+            }),
+            [flag] if flag == "--trace-account-redirects" => Ok(Self {
+                mode: Mode::AccountRedirectTrace,
+                profile: Some(PRODUCTION_PROFILE),
                 policy: Policy::production(),
             }),
             #[cfg(feature = "fixture")]
@@ -102,10 +108,19 @@ impl Launch {
             }
             _ => {
                 #[cfg(feature = "fixture")]
-                return Err("usage: music-window [--smoke | --trace-sign-in | --fixture URL UUID]");
+                return Err(
+                    "usage: music-window [--smoke | --trace-account-redirects | --trace-sign-in | --fixture URL UUID]",
+                );
                 #[cfg(not(feature = "fixture"))]
-                return Err("usage: music-window [--smoke]");
+                return Err("usage: music-window [--smoke | --trace-account-redirects]");
             }
+        }
+    }
+    fn account_trace(&self) -> AccountTrace {
+        match self.mode {
+            Mode::SignInTrace => AccountTrace::Isolated,
+            Mode::AccountRedirectTrace => AccountTrace::Observe,
+            _ => AccountTrace::Off,
         }
     }
 }
@@ -182,7 +197,7 @@ impl Shell {
             cx,
             self.launch.profile,
             self.launch.policy.clone(),
-            self.launch.mode == Mode::SignInTrace,
+            self.launch.account_trace(),
             sender,
         ) else {
             self.fail("Web view couldn’t start.");
@@ -338,7 +353,7 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
-                if self.launch.mode == Mode::SignInTrace {
+                if self.launch.account_trace() != AccountTrace::Off {
                     self.trace_host = url.as_ref().and_then(Url::host_str).map(str::to_owned);
                 }
                 if url
@@ -576,13 +591,18 @@ impl Render for Shell {
             .bg(rgb(0x171820))
             .text_color(rgb(0xf0f0f4))
             .p(px(5.))
-            .children((self.launch.mode == Mode::SignInTrace).then(|| {
+            .children((self.launch.account_trace() != AccountTrace::Off).then(|| {
                 let host = self.trace_host.as_deref().unwrap_or("not yet loaded");
+                let label = if self.launch.mode == Mode::SignInTrace {
+                    "Temporary sign-in trace"
+                } else {
+                    "Account redirect trace · normal profile"
+                };
                 div()
                     .px_3()
                     .py_2()
                     .text_sm()
-                    .child(format!("Temporary sign-in trace · Current host: {host}"))
+                    .child(format!("{label} · Current host: {host}"))
             }))
             .on_mouse_down(MouseButton::Left, |event, window, _| {
                 let rim = px(6.);
