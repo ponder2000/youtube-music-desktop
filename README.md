@@ -25,7 +25,13 @@
 
 Each release includes a SHA-256 checksum. To verify the download, put the ZIP and its `.sha256` file in the same folder and run `shasum -a 256 -c Youtube-Music-Desktop-macos-arm64.zip.sha256` there.
 
-Release builds are ad-hoc signed and not notarized. macOS may show a first-launch [Gatekeeper prompt](https://support.apple.com/en-us/102445).
+### If macOS says “Youtube Music” Not Opened
+
+GitHub builds are ad-hoc signed and not notarized, so Gatekeeper may block the first launch. If you downloaded the app from this repository’s release page and verified the checksum, follow [Apple’s Open Anyway instructions](https://support.apple.com/en-us/102445#openanyway):
+
+1. After trying to open the app, click **Done** on the warning.
+2. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** for **Youtube Music**.
+3. Confirm **Open** in the next prompt.
 
 ## Using the app
 
