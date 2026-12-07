@@ -4,7 +4,7 @@
 
 YouTube Music runs as the top-level official site at `https://music.youtube.com/` in one system WKWebView. The site owns Google sign-in, browse/search, library, queue, and playback. Rust owns the Mac window, native commands, WebView lifecycle, and recovery. The WebView stays alive during ordinary listening; the website data store outlives the app process.
 
-The baseline uses zero application-injected scripts and no optional media integration. There is no catalog implementation, private player API, cookie import, or stream extraction. The only identity change is the Safari product tokens described under the compatibility result. For a signed-in session inside the app, Google must accept the site's first-party sign-in in the app's WebKit profile. The default browser has a separate profile.
+The baseline injects no page-authored scripts; two app-owned scripts (scrollbar styling and the optional lyrics panel) run in isolated WebKit content worlds and never touch account pages and no optional media integration. There is no catalog implementation, private player API, cookie import, or stream extraction. The only identity change is the Safari product tokens described under the compatibility result. For a signed-in session inside the app, Google must accept the site's first-party sign-in in the app's WebKit profile. The default browser has a separate profile.
 
 ## Daily listening
 

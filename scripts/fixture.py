@@ -8,13 +8,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from math import pi, sin
 from pathlib import Path
+import json
 import plistlib
 import socket
 import struct
 import subprocess
 import sys
 from threading import Condition, Event, Thread
-from time import monotonic
+from time import monotonic, sleep
 from uuid import uuid4
 import wave
 
@@ -176,6 +177,37 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
+        elif self.path == "/lyrics":
+            self.document(
+                """
+                <!doctype html>
+                <title>Lyrics fixture</title>
+                <ytmusic-player-bar>
+                  <span class="title">Fixture Song</span>
+                  <span class="byline">Fixture Artist • 2024</span>
+                </ytmusic-player-bar>
+                <video src="/tone.wav" preload="metadata"></video>
+                <script>
+                  try {
+                    navigator.mediaSession.metadata = new MediaMetadata({
+                      title: 'Fixture Song', artist: 'Fixture Artist', album: 'Fixture Album'
+                    });
+                  } catch (_) {}
+                </script>
+                """
+            )
+        elif self.path.startswith("/api/search"):
+            body = json.dumps([{
+                "trackName": "Fixture Song",
+                "artistName": "Fixture Artist",
+                "duration": 0,
+                "syncedLyrics": "[00:00.00]First line\n[00:02.00]Second line",
+            }]).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         elif self.path == "/media":
             self.document(
                 """
@@ -446,6 +478,40 @@ def check_data_controls(http):
     check_relaunch(http, profile, None)
 
 
+def fullscreen_state(app):
+    mark = app.send("fullscreen state")
+    sleep(0.6)
+    line = next((l for l in app.trace.since(mark) if l.startswith("fullscreen=")), "")
+    return line
+
+
+def check_fullscreen(http):
+    with launch(http.origin + "/start", uuid4()) as app:
+        app.loaded()
+        app.send("fullscreen")
+        sleep(2.5)
+        entered = fullscreen_state(app)
+        if "fullscreen=true" not in entered or "exit_button=true" not in entered:
+            raise RuntimeError(f"Fullscreen did not open with an exit control: {entered}")
+        app.send("exit fullscreen")
+        sleep(2.5)
+        left = fullscreen_state(app)
+        if "fullscreen=false" not in left or "exit_button=false" not in left:
+            raise RuntimeError(f"Exit Full Screen did not leave fullscreen: {left}")
+        app.quit()
+
+
+def check_lyrics(http):
+    with launch(http.origin + "/lyrics", uuid4()) as app:
+        app.loaded()
+        before = http.trace.mark()
+        app.expect("lyrics rendered 2", app.send("lyrics"))
+        http.trace.expect(
+            before, lambda event: event[0].startswith("/api/search?"), "lyrics request"
+        )
+        app.quit()
+
+
 def check_media(http):
     with launch(http.origin + "/media", uuid4()) as app:
         app.loaded()
@@ -519,6 +585,10 @@ def main():
     with server() as http:
         check_data_controls(http)
     with server() as http:
+        check_fullscreen(http)
+    with server() as http:
+        check_lyrics(http)
+    with server() as http:
         check_media(http)
     with server() as http:
         check_scrollbars_and_cache(http)
@@ -526,7 +596,7 @@ def main():
         check_in_app_sign_in(http)
     with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, and native loader lifecycle.")
+    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, native loader lifecycle, synced lyrics panel, and fullscreen exit control.")
 
 
 if __name__ == "__main__":

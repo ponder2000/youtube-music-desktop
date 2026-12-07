@@ -32,6 +32,7 @@ use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtM
 
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
+pub mod lyrics;
 mod sign_in_trace;
 pub use sign_in_trace::AccountTrace;
 use sign_in_trace::SignInTrace;
@@ -41,6 +42,7 @@ pub struct Browser {
     native: Retained<WKWebView>,
     // WKWebView's navigationDelegate property is weak.
     delegate: Retained<NavigationDelegate>,
+    _lyrics: Option<Retained<lyrics::LyricsHandler>>,
 }
 
 fn safari_product_tokens() -> Retained<NSString> {
@@ -86,6 +88,7 @@ impl Browser {
         profile: Option<[u8; 16]>,
         policy: Policy,
         trace_sign_in: AccountTrace,
+        lyrics_messages: Sender<lyrics::Message>,
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
         if trace_sign_in == AccountTrace::Isolated && profile.is_some() {
@@ -93,6 +96,7 @@ impl Browser {
         }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
         let style_scrollbars = profile.is_some();
+        let mut lyrics_handler = None;
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let store = match profile {
@@ -125,7 +129,9 @@ impl Browser {
                         true,
                         &world,
                     );
-                config.userContentController().addUserScript(&script);
+                let controller = config.userContentController();
+                controller.addUserScript(&script);
+                lyrics_handler = Some(lyrics::install(mtm, &controller, lyrics_messages));
             }
             config
         };
@@ -170,7 +176,7 @@ impl Browser {
             if !valid_store {
                 return Err("WebKit did not use the requested website data store".into());
             }
-            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) {
+            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) * 2 {
                 return Err("WebKit unexpectedly contains user scripts".into());
             }
             #[cfg(feature = "fixture")]
@@ -188,6 +194,7 @@ impl Browser {
             entity: cx.new(|_| view),
             native,
             delegate,
+            _lyrics: lyrics_handler,
         })
     }
 
@@ -284,6 +291,14 @@ impl Browser {
 
     pub fn set_hidden(&self, hidden: bool) {
         self.native.setHidden(hidden);
+    }
+
+    pub fn toggle_lyrics(&self) {
+        lyrics::toggle(&self.native);
+    }
+
+    pub fn show_lyrics(&self, lines: &[crate::lyrics::Line], note: &str) {
+        lyrics::show(&self.native, lines, note);
     }
 
     pub fn set_document_visible(&self, visible: bool) {

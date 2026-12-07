@@ -24,6 +24,7 @@
 | Build and bundle | ARM64 `cargo fmt --check`, locked Clippy/tests/build, plist lint, architecture, minimum deployment target, signature verification. Launch the normal packaged executable through Launch Services in smoke mode: require a document commit, an attached visible child of nonzero size, an isolated nonpersistent store and an empty native user-script list. Separately check persistent named stores with the fixture bundle. |
 | Live packaged app | Fresh signed-out launch; visible/audible playback with zero injected scripts; page focus, resize, track changes, minimize/restore, close/Dock reopen, offline/retry and quit/relaunch. |
 | Account | Verify that the in-app sign-in navigation and return path are allowed and that a fixture session survives relaunch. Complete a Google-offered alternate method with the account owner to verify the real Premium session. |
+| Lyrics | Fixture renders line-synced LRC from a loopback API, honours clicks to seek, and stops requesting when the panel closes. Live LRCLIB matching is checked by hand for a few tracks. |
 | Media | Physical Play/Pause, Previous and Next; Control Center metadata/commands and updates after a track change, focused and minimized. Native controls ship only if independently verified. |
 
 ## Release steps

@@ -39,6 +39,8 @@ This exception applies only to this app. Releases that open without it require A
 
 - **Move the window** by dragging its thin rounded rim. Navigation, full screen, and **Open in Browser** are in the **View** menu.
 - **Open Settings** with **⌘,** for Open at Login, Clear Cache, and Delete All Data. Clear Cache preserves sign-in cookies; Delete All Data resets the app’s local WebKit profile.
+- **Synced lyrics** are available in **View → Show Lyrics** (⌘L). The panel follows playback, and clicking a line seeks there.
+- **Full screen** is **View → Toggle Full Screen** (⌃⌘F). While full screen, an **Exit Full Screen** button sits at the top right of the page.
 - **See loading without a layout shift.** Native Liquid Glass indicators appear on macOS 26 and later, with a blurred material on older versions. Scrollbars are hidden while scrolling remains available.
 
 The app respects YouTube Music’s cache headers. It reuses cacheable resources; it doesn’t keep an offline copy of the site. Closing the window keeps the current WebView alive for Dock reopen. Quit ends the session.
@@ -50,6 +52,12 @@ The app respects YouTube Music’s cache headers. It reuses cacheable resources;
 3. Complete any Google verification prompt, such as approving sign-in on your phone.
 
 Password-based sign-in has been verified in the app. Passkeys and other sign-in methods haven’t been verified. **Sign In in Default Browser…** only signs in that browser.
+
+## Lyrics
+
+**View → Show Lyrics** (⌘L) opens a glass panel over the player. Lyrics come from [LRCLIB](https://lrclib.net), a free, open lyrics database, and follow the song line by line; clicking a line seeks to it. Only the track title and artist leave your Mac. Requests identify the app as `Youtube Music Desktop` with this repository’s URL, as LRCLIB asks.
+
+Word-level sync, translations, romanization, and custom themes are not included yet. A track without line-synced lyrics shows a short note instead. The panel is an app feature, not part of YouTube Music; song lyrics remain the property of their rights holders.
 
 ## Build from source
 

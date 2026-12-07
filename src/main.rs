@@ -1,4 +1,4 @@
-use music_window::{model, webview};
+use music_window::{lyrics, model, webview};
 
 mod shell;
 
