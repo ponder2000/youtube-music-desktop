@@ -33,6 +33,8 @@ GitHub builds are ad-hoc signed and not notarized, so Gatekeeper may block the f
 2. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** for **Youtube Music**.
 3. Confirm **Open** in the next prompt.
 
+This exception applies only to this app. Releases that open without it require Apple Developer ID signing and notarization.
+
 ## Using the app
 
 - **Move the window** by dragging its thin rounded rim. Navigation, full screen, and **Open in Browser** are in the **View** menu.
