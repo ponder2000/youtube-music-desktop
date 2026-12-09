@@ -15,11 +15,14 @@ use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
+    lyrics,
     model::{BrowserEvent, Event, Failure, Model, Phase, Policy, SIGN_IN},
+    webview::lyrics as webview_lyrics,
     webview::{AccountTrace, Browser},
 };
 
 const APP_NAME: &str = "Youtube Music";
+mod fullscreen;
 mod glass;
 mod settings;
 const PRODUCTION_PROFILE: [u8; 16] =
@@ -33,6 +36,7 @@ actions!(
         Reload,
         OpenInBrowser,
         SignInHere,
+        Lyrics,
         SignInInBrowser,
         FocusPage,
         OpenSettings,
@@ -156,6 +160,11 @@ struct Shell {
     removing_data: bool,
     data_status: Option<&'static str>,
     loader: Option<glass::GlassLoader>,
+    lyrics: Option<Task<()>>,
+    lyrics_for: Option<String>,
+    lyrics_cache: std::collections::HashMap<String, Result<Vec<lyrics::Line>, String>>,
+    offline_backoff: u64,
+    exit_fullscreen: Option<fullscreen::ExitFullScreen>,
     trace_host: Option<String>,
 }
 
@@ -174,13 +183,26 @@ impl Shell {
             removing_data: false,
             data_status: None,
             loader: None,
+            lyrics: None,
+            lyrics_for: None,
+            lyrics_cache: std::collections::HashMap::new(),
+            offline_backoff: 2,
+            exit_fullscreen: None,
             trace_host: None,
         };
+        shell.exit_fullscreen = fullscreen::ExitFullScreen::install(window);
         shell.build(window, cx);
         shell
     }
 
     fn report(&self, line: &'static str) {
+        if self.launch.mode != Mode::Normal {
+            println!("{line}");
+        }
+    }
+
+    #[cfg_attr(not(feature = "fixture"), allow(dead_code))]
+    fn report_dynamic(&self, line: String) {
         if self.launch.mode != Mode::Normal {
             println!("{line}");
         }
@@ -192,12 +214,14 @@ impl Shell {
         self.attached = false;
         self.committed = false;
         let (sender, receiver) = async_channel::unbounded();
+        let (lyrics_sender, lyrics_receiver) = async_channel::unbounded();
         let Ok(browser) = Browser::build(
             window,
             cx,
             self.launch.profile,
             self.launch.policy.clone(),
             self.launch.account_trace(),
+            lyrics_sender,
             sender,
         ) else {
             self.fail("Web view couldn’t start.");
@@ -205,6 +229,17 @@ impl Shell {
             return;
         };
         self.browser = Some(browser);
+        self.lyrics_for = None;
+        self.lyrics = Some(cx.spawn_in(window, async move |shell, cx| {
+            while let Ok(message) = lyrics_receiver.recv().await {
+                let result = cx.update(|window, cx| {
+                    shell.update(cx, |shell, cx| shell.handle_lyrics(message, window, cx))
+                });
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        }));
         self.events = Some(cx.spawn_in(window, async move |shell, cx| {
             while let Ok(event) = receiver.recv().await {
                 let result =
@@ -253,6 +288,69 @@ impl Shell {
             self.launch.policy.home().clone()
         };
         self.navigate(Some(start), cx);
+    }
+
+    fn handle_lyrics(
+        &mut self,
+        message: webview_lyrics::Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match message {
+            webview_lyrics::Message::Visibility(false) => self.lyrics_for = None,
+            webview_lyrics::Message::Visibility(true) => {}
+            webview_lyrics::Message::Rendered(count) => {
+                if self.launch.mode != Mode::Normal {
+                    println!("webview lyrics rendered {count}");
+                }
+            }
+            webview_lyrics::Message::State(track) => {
+                let key = format!("{}\0{}\0{}", track.title, track.artist, track.duration);
+                if self.lyrics_for.as_deref() == Some(key.as_str()) {
+                    return;
+                }
+                if let Some(found) = self.lyrics_cache.get(&key) {
+                    if let Some(browser) = &self.browser {
+                        match found {
+                            Ok(lines) => browser.show_lyrics(lines, ""),
+                            Err(note) => browser.show_lyrics(&[], note),
+                        }
+                    }
+                    self.lyrics_for = Some(key);
+                    cx.notify();
+                    return;
+                }
+                self.lyrics_for = Some(key.clone());
+                let base = lyrics::base_url(&self.launch.policy);
+                cx.spawn_in(window, async move |shell, cx| {
+                    let found = cx
+                        .background_spawn(async move {
+                            // A third-party HTTP stack must never take the player down.
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                lyrics::find(&base, &track)
+                            }))
+                            .unwrap_or_else(|_| Err("Lyrics lookup failed.".into()))
+                        })
+                        .await;
+                    let _ = shell.update(cx, |shell, cx| {
+                        if let Some(browser) = &shell.browser {
+                            match found {
+                                Ok(lines) => browser.show_lyrics(&lines, ""),
+                                Err(note) => {
+                                    if shell.launch.mode != Mode::Normal {
+                                        println!("webview lyrics error: {note}");
+                                    }
+                                    browser.show_lyrics(&[], &note)
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
     }
 
     fn fail(&mut self, message: &'static str) {
@@ -338,6 +436,10 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
+                self.offline_backoff = 2;
+                if let Some(browser) = &self.browser {
+                    browser.set_hidden(false);
+                }
                 if self.launch.account_trace() != AccountTrace::Off {
                     self.trace_host = url.as_ref().and_then(Url::host_str).map(str::to_owned);
                 }
@@ -355,6 +457,7 @@ impl Shell {
                 }
             }
             Event::Finished(_) => {
+                self.offline_backoff = 2;
                 if self.launch.mode != Mode::Smoke {
                     self.report("webview finish");
                 } else if self.committed
@@ -369,6 +472,15 @@ impl Shell {
                 }
             }
             Event::Failed(..) if self.model.phase() == Phase::Ready => {}
+            Event::Failed(_, Failure::Offline, _) => {
+                self.status = None;
+                if let Some(browser) = &self.browser {
+                    // Hide WebKit's error page; the shell shows its own offline screen.
+                    browser.set_hidden(true);
+                }
+                self.report("webview offline");
+                self.schedule_offline_retry(cx);
+            }
             Event::Failed(_, Failure::UnsupportedBrowser, _) => {
                 self.status = None;
                 if let Some(browser) = &self.browser {
@@ -418,8 +530,58 @@ impl Shell {
         cx.notify();
     }
 
+    fn schedule_offline_retry(&mut self, cx: &mut Context<Self>) {
+        let delay = self.offline_backoff.clamp(2, 10);
+        self.offline_backoff = (delay * 2).min(10);
+        let view = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.entity().entity_id());
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(delay))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let same = shell
+                    .browser
+                    .as_ref()
+                    .map(|browser| browser.entity().entity_id())
+                    == view;
+                if same && shell.model.phase() == Phase::Failed(Failure::Offline) {
+                    shell.load_recovery(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some(browser) = &self.browser else { return };
+        let current = browser.current_url();
+        let url = if self.model.has_document() {
+            self.model
+                .recovery_url(current.as_ref(), &self.launch.policy)
+        } else {
+            self.launch.policy.home().clone()
+        };
+        self.model.retire();
+        if let Some(id) = browser.load(&url) {
+            self.model.expect(id);
+        }
+        cx.notify();
+    }
+
+    fn retry_offline(&mut self, cx: &mut Context<Self>) {
+        self.offline_backoff = 2;
+        self.load_recovery(cx);
+    }
+
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.removing_data {
+            return;
+        }
+        if self.model.phase() == Phase::Failed(Failure::Offline) {
+            self.retry_offline(cx);
             return;
         }
         if self.attached {
@@ -463,6 +625,9 @@ impl Shell {
         self.data_status = Some("Deleting website data…");
         self.status = Some("Deleting website data…");
         self.events = None;
+        self.lyrics = None;
+        self.lyrics_for = None;
+        self.lyrics_cache.clear();
         self.browser = None;
         self.attached = false;
         self.model = Model::new();
@@ -601,19 +766,59 @@ impl Render for Shell {
                     window.start_window_move();
                 }
             });
+        if phase == Phase::Failed(Failure::Offline) {
+            return root.child(div().flex_1().flex().items_center().justify_center().p_8().child(
+                glass::panel(true)
+                    .max_w(px(380.))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .text_center()
+                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).child("No internet connection"))
+                    .child(div().text_sm().child("Check your Wi-Fi or network. This window reconnects on its own as soon as the connection is back."))
+                    .child(
+                        div()
+                            .id("retry-offline")
+                            .role(Role::Button)
+                            .aria_label("Retry now")
+                            .focusable()
+                            .tab_index(0)
+                            .rounded_full()
+                            .bg(gpui::rgba(0xffffff12))
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .child("Retry now")
+                            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    shell.retry_offline(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.retry_offline(cx))),
+                    ),
+            ));
+        }
         if phase == Phase::Failed(Failure::UnsupportedBrowser) {
+            if self.launch.mode != Mode::Normal {
+                println!(
+                    "fallback debug reported={} hidden={:?}",
+                    self.fallback_reported,
+                    self.browser.as_ref().map(Browser::is_hidden)
+                );
+            }
             if self.launch.mode != Mode::Normal && !self.fallback_reported {
                 self.fallback_reported = true;
-                cx.on_next_frame(window, |shell, _, _| {
-                    if shell.model.phase() == Phase::Failed(Failure::UnsupportedBrowser)
-                        && shell.browser.as_ref().is_some_and(Browser::is_hidden)
-                    {
-                        shell.report("native fallback visible");
-                        if shell.launch.mode == Mode::Smoke {
-                            std::process::exit(1);
-                        }
+                if self.browser.as_ref().is_some_and(Browser::is_hidden) {
+                    self.report("native fallback visible");
+                    if self.launch.mode == Mode::Smoke {
+                        std::process::exit(1);
                     }
-                });
+                }
             }
             return root.child(
                 div()
@@ -822,6 +1027,11 @@ fn install_menus(
         let url = Url::parse(SIGN_IN).expect("valid Music sign-in URL");
         shell.navigate(Some(url), cx);
     });
+    on_window_action::<Lyrics>(cx, window, |shell, _, _| {
+        if let Some(browser) = &shell.browser {
+            browser.toggle_lyrics();
+        }
+    });
     on_window_action::<SignInInBrowser>(cx, window, |shell, _, cx| {
         shell.open_url(Url::parse(SIGN_IN).expect("valid Music sign-in URL"), cx);
     });
@@ -867,6 +1077,7 @@ fn install_menus(
         KeyBinding::new("cmd-r", Reload, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
         KeyBinding::new("cmd-shift-o", OpenInBrowser, None),
+        KeyBinding::new("cmd-l", Lyrics, None),
         KeyBinding::new("cmd-shift-l", FocusPage, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-m", Minimize, None),
@@ -895,6 +1106,7 @@ fn install_menus(
             MenuItem::action("Forward", Forward),
             MenuItem::action("Reload or Retry", Reload),
             MenuItem::action("Open in Browser", OpenInBrowser),
+            MenuItem::action("Show Lyrics", Lyrics),
             MenuItem::action("Sign In to This App…", SignInHere),
             MenuItem::action("Sign In in Default Browser…", SignInInBrowser),
             MenuItem::action("Focus Page", FocusPage),
@@ -957,6 +1169,40 @@ fn fixture_commands(
                             });
                         });
                     });
+                }
+                "visible" => {
+                    let _ = window.update(cx, |shell, _, _| {
+                        let attached = shell.browser.as_ref().is_some_and(Browser::attached);
+                        shell.report_dynamic(format!("webview attached={attached}"));
+                    });
+                }
+                "fullscreen" => {
+                    cx.update(|cx| cx.dispatch_action(&ToggleFullscreen));
+                }
+                "exit fullscreen" => {
+                    let _ = window.update(cx, |shell, _, _| {
+                        if let Some(button) = &shell.exit_fullscreen {
+                            button.click();
+                        }
+                    });
+                }
+                "fullscreen state" => {
+                    let _ = window.update(cx, |shell, window, _| {
+                        let fullscreen = native_window(window).is_some_and(|native| {
+                            native.styleMask().contains(NSWindowStyleMask::FullScreen)
+                        });
+                        let exit = shell
+                            .exit_fullscreen
+                            .as_ref()
+                            .is_some_and(|button| button.is_visible());
+                        let native = native_window(window).map(|native| native.frame());
+                        shell.report_dynamic(format!(
+                            "fullscreen={fullscreen} exit_button={exit} frame={native:?}"
+                        ));
+                    });
+                }
+                "lyrics" => {
+                    cx.update(|cx| cx.dispatch_action(&Lyrics));
                 }
                 "settings" => {
                     cx.update(|cx| cx.dispatch_action(&OpenSettings));

@@ -16,8 +16,10 @@ use objc2::{
 use objc2_app_kit::{NSColor, NSWindow};
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSDate, NSError, NSHTTPURLResponse, NSObjectProtocol, NSSet,
-    NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain,
-    NSURLErrorFailingURLErrorKey, NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE,
+    NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED,
+    NSURLErrorCannotConnectToHost as URL_ERROR_UNREACHABLE,
+    NSURLErrorCannotFindHost as URL_ERROR_NO_HOST, NSURLErrorDomain, NSURLErrorFailingURLErrorKey,
+    NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE, NSURLErrorTimedOut as URL_ERROR_TIMEOUT,
     NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
@@ -32,6 +34,7 @@ use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtM
 
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
+pub mod lyrics;
 mod sign_in_trace;
 pub use sign_in_trace::AccountTrace;
 use sign_in_trace::SignInTrace;
@@ -41,6 +44,7 @@ pub struct Browser {
     native: Retained<WKWebView>,
     // WKWebView's navigationDelegate property is weak.
     delegate: Retained<NavigationDelegate>,
+    _lyrics: Option<Retained<lyrics::LyricsHandler>>,
 }
 
 fn safari_product_tokens() -> Retained<NSString> {
@@ -86,6 +90,7 @@ impl Browser {
         profile: Option<[u8; 16]>,
         policy: Policy,
         trace_sign_in: AccountTrace,
+        lyrics_messages: Sender<lyrics::Message>,
         sender: Sender<BrowserEvent>,
     ) -> Result<Self, String> {
         if trace_sign_in == AccountTrace::Isolated && profile.is_some() {
@@ -93,6 +98,7 @@ impl Browser {
         }
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
         let style_scrollbars = profile.is_some();
+        let mut lyrics_handler = None;
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let store = match profile {
@@ -125,7 +131,9 @@ impl Browser {
                         true,
                         &world,
                     );
-                config.userContentController().addUserScript(&script);
+                let controller = config.userContentController();
+                controller.addUserScript(&script);
+                lyrics_handler = Some(lyrics::install(mtm, &controller, lyrics_messages));
             }
             config
         };
@@ -170,7 +178,7 @@ impl Browser {
             if !valid_store {
                 return Err("WebKit did not use the requested website data store".into());
             }
-            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) {
+            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) * 2 {
                 return Err("WebKit unexpectedly contains user scripts".into());
             }
             #[cfg(feature = "fixture")]
@@ -188,6 +196,7 @@ impl Browser {
             entity: cx.new(|_| view),
             native,
             delegate,
+            _lyrics: lyrics_handler,
         })
     }
 
@@ -284,6 +293,14 @@ impl Browser {
 
     pub fn set_hidden(&self, hidden: bool) {
         self.native.setHidden(hidden);
+    }
+
+    pub fn toggle_lyrics(&self) {
+        lyrics::toggle(&self.native);
+    }
+
+    pub fn show_lyrics(&self, lines: &[crate::lyrics::Line], note: &str) {
+        lyrics::show(&self.native, lines, note);
     }
 
     pub fn set_document_visible(&self, visible: bool) {
@@ -671,7 +688,11 @@ fn failure_kind(error: &NSError) -> Failure {
     if domain.isEqualToString(unsafe { NSURLErrorDomain }) {
         match error.code() {
             URL_ERROR_CANCELLED => return Failure::Cancelled,
-            URL_ERROR_OFFLINE => return Failure::Offline,
+            // No route, no DNS, host unreachable or a timeout mean "try again when
+            // the network is back". A dropped link stays a page failure.
+            URL_ERROR_OFFLINE | URL_ERROR_NO_HOST | URL_ERROR_UNREACHABLE | URL_ERROR_TIMEOUT => {
+                return Failure::Offline;
+            }
             _ => {}
         }
     }

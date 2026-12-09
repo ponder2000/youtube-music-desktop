@@ -25,12 +25,23 @@
 
 Each release includes a SHA-256 checksum. To verify the download, put the ZIP and its `.sha256` file in the same folder and run `shasum -a 256 -c Youtube-Music-Desktop-macos-arm64.zip.sha256` there.
 
-Release builds are ad-hoc signed and not notarized. macOS may show a first-launch [Gatekeeper prompt](https://support.apple.com/en-us/102445).
+### If macOS says “Youtube Music” Not Opened
+
+GitHub builds are ad-hoc signed and not notarized, so Gatekeeper may block the first launch. If you downloaded the app from this repository’s release page and verified the checksum, follow [Apple’s Open Anyway instructions](https://support.apple.com/en-us/102445#openanyway):
+
+1. After trying to open the app, click **Done** on the warning.
+2. Open **System Settings → Privacy & Security**, scroll to **Security**, and click **Open Anyway** for **Youtube Music**.
+3. Confirm **Open** in the next prompt.
+
+This exception applies only to this app. Releases that open without it require Apple Developer ID signing and notarization.
 
 ## Using the app
 
 - **Move the window** by dragging its thin rounded rim. Navigation, full screen, and **Open in Browser** are in the **View** menu.
 - **Open Settings** with **⌘,** for Open at Login, Clear Cache, and Delete All Data. Clear Cache preserves sign-in cookies; Delete All Data resets the app’s local WebKit profile.
+- **No network at launch** shows a built-in “No internet connection” screen instead of WebKit’s error page. It retries in the background with a growing delay and opens YouTube Music by itself once the network answers; **Retry now** skips the wait.
+- **Synced lyrics** are available in **View → Show Lyrics** (⌘L). The panel follows playback, and clicking a line seeks there.
+- **Full screen** is **View → Toggle Full Screen** (⌃⌘F). While full screen, an **Exit Full Screen** button sits at the top right of the page.
 - **See loading without a layout shift.** Native Liquid Glass indicators appear on macOS 26 and later, with a blurred material on older versions. Scrollbars are hidden while scrolling remains available.
 
 The app respects YouTube Music’s cache headers. It reuses cacheable resources; it doesn’t keep an offline copy of the site. Closing the window keeps the current WebView alive for Dock reopen. Quit ends the session.
@@ -42,6 +53,12 @@ The app respects YouTube Music’s cache headers. It reuses cacheable resources;
 3. Complete any Google verification prompt, such as approving sign-in on your phone.
 
 Password-based sign-in has been verified in the app. Passkeys and other sign-in methods haven’t been verified. **Sign In in Default Browser…** only signs in that browser.
+
+## Lyrics
+
+**View → Show Lyrics** (⌘L) opens a glass panel over the player. Lyrics come from [LRCLIB](https://lrclib.net), a free, open lyrics database, and follow the song line by line; clicking a line seeks to it. Only the track title and artist leave your Mac. Requests identify the app as `Youtube Music Desktop` with this repository’s URL, as LRCLIB asks.
+
+The lookup tries the reported artist, then the title alone, then a free-text search, and accepts the closest duration. If only plain text exists, it is shown without highlighting or seeking. Word-level sync, translations, romanization, and custom themes are not included yet. The panel is an app feature, not part of YouTube Music; song lyrics remain the property of their rights holders.
 
 ## Build from source
 
@@ -79,4 +96,4 @@ The smoke check verifies that the live Music page loads; it doesn’t verify Goo
 
 ---
 
-Developed by [@chothathanos](https://x.com/chothathanos). An unofficial Mac wrapper, independent of YouTube and Google.
+Developed by [@chotathanos on X](https://x.com/chotathanos). An unofficial Mac wrapper, independent of YouTube and Google.
