@@ -263,8 +263,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def server():
-    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+def server(port=0):
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as http:
         http.origin = f"http://127.0.0.1:{http.server_port}"
         http.trace = Trace()
         http.mode = "seed"
@@ -485,6 +485,21 @@ def fullscreen_state(app):
     return line
 
 
+def check_offline_recovery():
+    # Reserve then release a port so the first launch has nothing to connect to.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    with launch(f"http://127.0.0.1:{port}/start", uuid4()) as app:
+        app.expect("offline", source="webview")
+        with server(port) as http:
+            app.loaded()
+            request(http, "/start")
+        mark = app.send("visible")
+        app.trace.expect(mark, lambda line: line == "webview attached=true", "recovered view")
+        app.quit()
+
+
 def check_fullscreen(http):
     with launch(http.origin + "/start", uuid4()) as app:
         app.loaded()
@@ -584,6 +599,7 @@ def main():
                     raise RuntimeError("The unsupported browser document was reported as usable")
     with server() as http:
         check_data_controls(http)
+    check_offline_recovery()
     with server() as http:
         check_fullscreen(http)
     with server() as http:
@@ -596,7 +612,7 @@ def main():
         check_in_app_sign_in(http)
     with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, native loader lifecycle, synced lyrics panel, and fullscreen exit control.")
+    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, native loader lifecycle, synced lyrics panel, fullscreen exit control, and offline auto-reconnect.")
 
 
 if __name__ == "__main__":

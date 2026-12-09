@@ -39,6 +39,7 @@ This exception applies only to this app. Releases that open without it require A
 
 - **Move the window** by dragging its thin rounded rim. Navigation, full screen, and **Open in Browser** are in the **View** menu.
 - **Open Settings** with **⌘,** for Open at Login, Clear Cache, and Delete All Data. Clear Cache preserves sign-in cookies; Delete All Data resets the app’s local WebKit profile.
+- **No network at launch** shows a built-in “No internet connection” screen instead of WebKit’s error page. It retries in the background with a growing delay and opens YouTube Music by itself once the network answers; **Retry now** skips the wait.
 - **Synced lyrics** are available in **View → Show Lyrics** (⌘L). The panel follows playback, and clicking a line seeks there.
 - **Full screen** is **View → Toggle Full Screen** (⌃⌘F). While full screen, an **Exit Full Screen** button sits at the top right of the page.
 - **See loading without a layout shift.** Native Liquid Glass indicators appear on macOS 26 and later, with a blurred material on older versions. Scrollbars are hidden while scrolling remains available.

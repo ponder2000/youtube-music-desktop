@@ -163,6 +163,7 @@ struct Shell {
     lyrics: Option<Task<()>>,
     lyrics_for: Option<String>,
     lyrics_cache: std::collections::HashMap<String, Result<Vec<lyrics::Line>, String>>,
+    offline_backoff: u64,
     exit_fullscreen: Option<fullscreen::ExitFullScreen>,
     trace_host: Option<String>,
 }
@@ -185,6 +186,7 @@ impl Shell {
             lyrics: None,
             lyrics_for: None,
             lyrics_cache: std::collections::HashMap::new(),
+            offline_backoff: 2,
             exit_fullscreen: None,
             trace_host: None,
         };
@@ -434,6 +436,10 @@ impl Shell {
                 self.committed = false;
             }
             Event::Committed(_, url) => {
+                self.offline_backoff = 2;
+                if let Some(browser) = &self.browser {
+                    browser.set_hidden(false);
+                }
                 if self.launch.account_trace() != AccountTrace::Off {
                     self.trace_host = url.as_ref().and_then(Url::host_str).map(str::to_owned);
                 }
@@ -451,6 +457,7 @@ impl Shell {
                 }
             }
             Event::Finished(_) => {
+                self.offline_backoff = 2;
                 if self.launch.mode != Mode::Smoke {
                     self.report("webview finish");
                 } else if self.committed
@@ -465,6 +472,15 @@ impl Shell {
                 }
             }
             Event::Failed(..) if self.model.phase() == Phase::Ready => {}
+            Event::Failed(_, Failure::Offline, _) => {
+                self.status = None;
+                if let Some(browser) = &self.browser {
+                    // Hide WebKit's error page; the shell shows its own offline screen.
+                    browser.set_hidden(true);
+                }
+                self.report("webview offline");
+                self.schedule_offline_retry(cx);
+            }
             Event::Failed(_, Failure::UnsupportedBrowser, _) => {
                 self.status = None;
                 if let Some(browser) = &self.browser {
@@ -514,8 +530,58 @@ impl Shell {
         cx.notify();
     }
 
+    fn schedule_offline_retry(&mut self, cx: &mut Context<Self>) {
+        let delay = self.offline_backoff.clamp(2, 10);
+        self.offline_backoff = (delay * 2).min(10);
+        let view = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.entity().entity_id());
+        cx.spawn(async move |shell, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(delay))
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let same = shell
+                    .browser
+                    .as_ref()
+                    .map(|browser| browser.entity().entity_id())
+                    == view;
+                if same && shell.model.phase() == Phase::Failed(Failure::Offline) {
+                    shell.load_recovery(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_recovery(&mut self, cx: &mut Context<Self>) {
+        let Some(browser) = &self.browser else { return };
+        let current = browser.current_url();
+        let url = if self.model.has_document() {
+            self.model
+                .recovery_url(current.as_ref(), &self.launch.policy)
+        } else {
+            self.launch.policy.home().clone()
+        };
+        self.model.retire();
+        if let Some(id) = browser.load(&url) {
+            self.model.expect(id);
+        }
+        cx.notify();
+    }
+
+    fn retry_offline(&mut self, cx: &mut Context<Self>) {
+        self.offline_backoff = 2;
+        self.load_recovery(cx);
+    }
+
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.removing_data {
+            return;
+        }
+        if self.model.phase() == Phase::Failed(Failure::Offline) {
+            self.retry_offline(cx);
             return;
         }
         if self.attached {
@@ -700,6 +766,43 @@ impl Render for Shell {
                     window.start_window_move();
                 }
             });
+        if phase == Phase::Failed(Failure::Offline) {
+            return root.child(div().flex_1().flex().items_center().justify_center().p_8().child(
+                glass::panel(true)
+                    .max_w(px(380.))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .text_center()
+                    .child(div().text_xl().font_weight(gpui::FontWeight::SEMIBOLD).child("No internet connection"))
+                    .child(div().text_sm().child("Check your Wi-Fi or network. This window reconnects on its own as soon as the connection is back."))
+                    .child(
+                        div()
+                            .id("retry-offline")
+                            .role(Role::Button)
+                            .aria_label("Retry now")
+                            .focusable()
+                            .tab_index(0)
+                            .rounded_full()
+                            .bg(gpui::rgba(0xffffff12))
+                            .px_3()
+                            .py_2()
+                            .text_sm()
+                            .cursor_pointer()
+                            .hover(|style| style.underline())
+                            .child("Retry now")
+                            .on_key_down(cx.listener(|shell, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    shell.retry_offline(cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|shell, _, _, cx| shell.retry_offline(cx))),
+                    ),
+            ));
+        }
         if phase == Phase::Failed(Failure::UnsupportedBrowser) {
             if self.launch.mode != Mode::Normal {
                 println!(
@@ -1065,6 +1168,12 @@ fn fixture_commands(
                                 });
                             });
                         });
+                    });
+                }
+                "visible" => {
+                    let _ = window.update(cx, |shell, _, _| {
+                        let attached = shell.browser.as_ref().is_some_and(Browser::attached);
+                        shell.report_dynamic(format!("webview attached={attached}"));
                     });
                 }
                 "fullscreen" => {

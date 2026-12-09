@@ -16,8 +16,10 @@ use objc2::{
 use objc2_app_kit::{NSColor, NSWindow};
 use objc2_foundation::{
     MainThreadMarker, NSBundle, NSDate, NSError, NSHTTPURLResponse, NSObjectProtocol, NSSet,
-    NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED, NSURLErrorDomain,
-    NSURLErrorFailingURLErrorKey, NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE,
+    NSString, NSURL, NSURLErrorCancelled as URL_ERROR_CANCELLED,
+    NSURLErrorCannotConnectToHost as URL_ERROR_UNREACHABLE,
+    NSURLErrorCannotFindHost as URL_ERROR_NO_HOST, NSURLErrorDomain, NSURLErrorFailingURLErrorKey,
+    NSURLErrorNotConnectedToInternet as URL_ERROR_OFFLINE, NSURLErrorTimedOut as URL_ERROR_TIMEOUT,
     NSURLRequest, NSUUID, ns_string,
 };
 use objc2_web_kit::{
@@ -686,7 +688,11 @@ fn failure_kind(error: &NSError) -> Failure {
     if domain.isEqualToString(unsafe { NSURLErrorDomain }) {
         match error.code() {
             URL_ERROR_CANCELLED => return Failure::Cancelled,
-            URL_ERROR_OFFLINE => return Failure::Offline,
+            // No route, no DNS, host unreachable or a timeout mean "try again when
+            // the network is back". A dropped link stays a page failure.
+            URL_ERROR_OFFLINE | URL_ERROR_NO_HOST | URL_ERROR_UNREACHABLE | URL_ERROR_TIMEOUT => {
+                return Failure::Offline;
+            }
             _ => {}
         }
     }
