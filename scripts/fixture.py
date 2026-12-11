@@ -156,8 +156,10 @@ class Handler(BaseHTTPRequestHandler):
                       && getComputedStyle(box).scrollbarWidth === 'none'
                       && window.innerWidth === root.clientWidth
                       && box.clientWidth === 200 && box.clientHeight === 100;
+                  const no_bounce = getComputedStyle(root).overscrollBehavior === 'none'
+                      && getComputedStyle(box).overscrollBehavior === 'none';
                   (async () => {
-                    if (!hidden || root.scrollTop !== 40 ||
+                    if (!hidden || !no_bounce || root.scrollTop !== 40 ||
                         box.scrollTop !== 120 || box.scrollLeft !== 80) {
                       throw new Error('scrollbars');
                     }

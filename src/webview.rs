@@ -112,11 +112,12 @@ impl Browser {
             if style_scrollbars {
                 let origin = policy.home().origin().ascii_serialization();
                 // Hiding only the WebKit pseudo-element can leave a native scrollbar gutter.
+                // WebKit rubber-bands the page past its ends unless overscroll is suppressed.
                 let source = NSString::from_str(&format!(
                     r#"(() => {{
                         if (location.origin !== "{origin}") return;
                         const sheet = new CSSStyleSheet();
-                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; }}
+                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; overscroll-behavior: none !important; }}
                             *::-webkit-scrollbar {{ display: none !important; }}`);
                         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
                     }})();"#
