@@ -1,6 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
 };
 
 use async_channel::Sender;
@@ -35,6 +36,7 @@ use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtMacos, WebViewExtM
 use crate::model::{BrowserEvent, Decision, Event, Failure, NavigationId, NavigationKind, Policy};
 
 pub mod lyrics;
+mod offline;
 mod sign_in_trace;
 pub use sign_in_trace::AccountTrace;
 use sign_in_trace::SignInTrace;
@@ -45,6 +47,7 @@ pub struct Browser {
     // WKWebView's navigationDelegate property is weak.
     delegate: Retained<NavigationDelegate>,
     _lyrics: Option<Retained<lyrics::LyricsHandler>>,
+    _offline: Option<Retained<offline::OfflineHandler>>,
 }
 
 fn safari_product_tokens() -> Retained<NSString> {
@@ -99,6 +102,8 @@ impl Browser {
         let mtm = MainThreadMarker::new().ok_or("WebKit requires the main thread")?;
         let style_scrollbars = profile.is_some();
         let mut lyrics_handler = None;
+        let mut offline_handler = None;
+        let generation = Rc::new(Cell::new(0));
         let config = unsafe {
             let config = WKWebViewConfiguration::new(mtm);
             let store = match profile {
@@ -112,11 +117,12 @@ impl Browser {
             if style_scrollbars {
                 let origin = policy.home().origin().ascii_serialization();
                 // Hiding only the WebKit pseudo-element can leave a native scrollbar gutter.
+                // WebKit rubber-bands the page past its ends unless overscroll is suppressed.
                 let source = NSString::from_str(&format!(
                     r#"(() => {{
                         if (location.origin !== "{origin}") return;
                         const sheet = new CSSStyleSheet();
-                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; }}
+                        sheet.replaceSync(`:root, * {{ scrollbar-width: none !important; overscroll-behavior: none !important; }}
                             *::-webkit-scrollbar {{ display: none !important; }}`);
                         document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
                     }})();"#
@@ -134,12 +140,19 @@ impl Browser {
                 let controller = config.userContentController();
                 controller.addUserScript(&script);
                 lyrics_handler = Some(lyrics::install(mtm, &controller, lyrics_messages));
+                offline_handler = Some(offline::install(
+                    mtm,
+                    &controller,
+                    &policy.home().origin().ascii_serialization(),
+                    sender.clone(),
+                    Rc::clone(&generation),
+                ));
             }
             config
         };
         #[cfg(feature = "fixture")]
         let fixture = policy.home().scheme() == "http";
-        let delegate = NavigationDelegate::new(mtm, policy, trace_sign_in, sender);
+        let delegate = NavigationDelegate::new(mtm, policy, trace_sign_in, sender, generation);
         let popup_delegate = delegate.clone();
         let builder = WebViewBuilder::new()
             .with_autoplay(false)
@@ -178,7 +191,7 @@ impl Browser {
             if !valid_store {
                 return Err("WebKit did not use the requested website data store".into());
             }
-            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) * 2 {
+            if view.raw().manager().userScripts().count() != usize::from(style_scrollbars) * 3 {
                 return Err("WebKit unexpectedly contains user scripts".into());
             }
             #[cfg(feature = "fixture")]
@@ -197,6 +210,7 @@ impl Browser {
             native,
             delegate,
             _lyrics: lyrics_handler,
+            _offline: offline_handler,
         })
     }
 
@@ -370,7 +384,7 @@ struct DelegateState {
     signing_in: Cell<bool>,
     sign_in_trace: SignInTrace,
     sender: Sender<BrowserEvent>,
-    generation: Cell<u64>,
+    generation: Rc<Cell<u64>>,
     navigations: RefCell<Navigations>,
 }
 
@@ -602,13 +616,14 @@ impl NavigationDelegate {
         policy: Policy,
         trace_sign_in: AccountTrace,
         sender: Sender<BrowserEvent>,
+        generation: Rc<Cell<u64>>,
     ) -> Retained<Self> {
         let delegate = mtm.alloc::<Self>().set_ivars(DelegateState {
             policy,
             signing_in: Cell::new(false),
             sign_in_trace: SignInTrace::new(trace_sign_in),
             sender,
-            generation: Cell::new(0),
+            generation,
             navigations: RefCell::default(),
         });
         unsafe { msg_send![super(delegate), init] }

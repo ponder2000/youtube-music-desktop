@@ -194,6 +194,7 @@ pub enum Event {
     ResponseStatus(u16),
     Finished(NavigationId),
     Failed(NavigationId, Failure, Option<Url>),
+    OfflinePage(bool),
     Terminated,
     Blocked,
     PopupBlocked { user_link: bool },
@@ -297,6 +298,7 @@ impl Model {
                 }
                 self.latest = *id;
                 self.navigation = Navigation::Active(*id);
+                self.failed_site = None;
                 self.phase = Phase::Loading;
             }
             Event::Committed(id, url) if self.navigation.matches(*id) => {
@@ -309,7 +311,9 @@ impl Model {
             Event::Finished(id) if self.navigation.matches(*id) => {
                 self.navigation = Navigation::Idle;
                 self.has_document = true;
-                self.phase = Phase::Ready;
+                if self.phase != Phase::Failed(Failure::Offline) {
+                    self.phase = Phase::Ready;
+                }
             }
             Event::Failed(id, failure, url) if self.navigation.matches(*id) => {
                 self.navigation = Navigation::Idle;
@@ -319,6 +323,22 @@ impl Model {
                     Failure::Cancelled => Phase::Failed(Failure::Navigation),
                     other => Phase::Failed(*other),
                 };
+            }
+            Event::OfflinePage(offline) => {
+                if *offline {
+                    if self.phase == Phase::Failed(Failure::Offline) {
+                        return false;
+                    }
+                    self.phase = Phase::Failed(Failure::Offline);
+                } else {
+                    if self.phase != Phase::Failed(Failure::Offline)
+                        || !self.has_document
+                        || !matches!(self.navigation, Navigation::Idle)
+                    {
+                        return false;
+                    }
+                    self.phase = Phase::Ready;
+                }
             }
             Event::Terminated => {
                 self.retire();
@@ -558,6 +578,34 @@ mod tests {
         assert!(model.apply(&Event::Started(4), &policy));
         assert!(!model.apply(&Event::Finished(3), &policy));
         assert!(model.apply(&Event::Finished(4), &policy));
+    }
+
+    #[test]
+    fn offline_page_reports_survive_finish_and_clear_when_the_promo_goes_away() {
+        let policy = Policy::production();
+        let mut model = Model::new();
+        let home = Url::parse(HOME).unwrap();
+        model.expect(1);
+        assert!(model.apply(&Event::Started(1), &policy));
+        assert!(model.apply(&Event::Committed(1, Some(home.clone())), &policy));
+        assert!(model.apply(&Event::OfflinePage(true), &policy));
+        assert!(model.apply(&Event::Finished(1), &policy));
+        assert_eq!(model.phase(), Phase::Failed(Failure::Offline));
+        assert_eq!(model.recovery_url(Some(&home), &policy), home);
+        assert!(model.apply(&Event::OfflinePage(false), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
+
+        // A report that arrives while a navigation is still in flight can only
+        // mark offline; clearing waits until the document settles.
+        model.expect(2);
+        assert!(model.apply(&Event::Started(2), &policy));
+        assert!(!model.apply(&Event::OfflinePage(false), &policy));
+        assert!(model.apply(&Event::OfflinePage(true), &policy));
+        assert!(!model.apply(&Event::OfflinePage(false), &policy));
+        assert!(model.apply(&Event::Finished(2), &policy));
+        assert_eq!(model.phase(), Phase::Failed(Failure::Offline));
+        assert!(model.apply(&Event::OfflinePage(false), &policy));
+        assert_eq!(model.phase(), Phase::Ready);
     }
 
     #[test]
