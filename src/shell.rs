@@ -15,7 +15,7 @@ use url::Url;
 use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    lyrics,
+    connectivity, lyrics,
     model::{BrowserEvent, Event, Failure, Model, Phase, Policy, SIGN_IN},
     webview::lyrics as webview_lyrics,
     webview::{AccountTrace, Browser},
@@ -164,6 +164,11 @@ struct Shell {
     lyrics_for: Option<String>,
     lyrics_cache: std::collections::HashMap<String, Result<Vec<lyrics::Line>, String>>,
     offline_backoff: u64,
+    offline_epoch: u64,
+    offline_recovery: bool,
+    offline_probe_failures: u8,
+    page_offline: bool,
+    page_healthy: bool,
     exit_fullscreen: Option<fullscreen::ExitFullScreen>,
     trace_host: Option<String>,
 }
@@ -187,6 +192,11 @@ impl Shell {
             lyrics_for: None,
             lyrics_cache: std::collections::HashMap::new(),
             offline_backoff: 2,
+            offline_epoch: 0,
+            offline_recovery: false,
+            offline_probe_failures: 0,
+            page_offline: false,
+            page_healthy: false,
             exit_fullscreen: None,
             trace_host: None,
         };
@@ -287,7 +297,7 @@ impl Shell {
         } else {
             self.launch.policy.home().clone()
         };
-        self.navigate(Some(start), cx);
+        self.probe_online(Some(start), cx);
     }
 
     fn handle_lyrics(
@@ -429,15 +439,37 @@ impl Shell {
                 }
                 self.report("webview popup blocked");
             }
+            Event::OfflinePage(offline) => {
+                if offline {
+                    if !self.page_offline {
+                        self.enter_offline(true, cx);
+                    }
+                } else {
+                    self.page_healthy = true;
+                    if self.page_offline {
+                        self.page_offline = false;
+                        if self.model.phase() != Phase::Failed(Failure::Offline)
+                            && self.offline_recovery
+                        {
+                            self.finish_offline_recovery(cx);
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
             _ if !changed => return,
             Event::Started(_) => {
                 self.status = None;
                 self.external = None;
                 self.committed = false;
+                self.page_offline = false;
+                self.page_healthy = false;
             }
             Event::Committed(_, url) => {
-                self.offline_backoff = 2;
-                if let Some(browser) = &self.browser {
+                if !self.offline_recovery
+                    && let Some(browser) = &self.browser
+                {
                     browser.set_hidden(false);
                 }
                 if self.launch.account_trace() != AccountTrace::Off {
@@ -457,7 +489,6 @@ impl Shell {
                 }
             }
             Event::Finished(_) => {
-                self.offline_backoff = 2;
                 if self.launch.mode != Mode::Smoke {
                     self.report("webview finish");
                 } else if self.committed
@@ -470,16 +501,22 @@ impl Shell {
                     self.report("webview smoke passed");
                     cx.quit();
                 }
+                if self.offline_recovery {
+                    if self.model.phase() == Phase::Failed(Failure::Offline)
+                        && self.page_healthy
+                        && !self.page_offline
+                    {
+                        self.model
+                            .apply(&Event::OfflinePage(false), &self.launch.policy);
+                    }
+                    if self.model.phase() == Phase::Ready {
+                        self.schedule_recovery_confirmation(cx);
+                    }
+                }
             }
             Event::Failed(..) if self.model.phase() == Phase::Ready => {}
             Event::Failed(_, Failure::Offline, _) => {
-                self.status = None;
-                if let Some(browser) = &self.browser {
-                    // Hide WebKit's error page; the shell shows its own offline screen.
-                    browser.set_hidden(true);
-                }
-                self.report("webview offline");
-                self.schedule_offline_retry(cx);
+                self.enter_offline(false, cx);
             }
             Event::Failed(_, Failure::UnsupportedBrowser, _) => {
                 self.status = None;
@@ -510,6 +547,10 @@ impl Shell {
         self.external = None;
         self.committed = false;
         self.fallback_reported = false;
+        self.page_offline = false;
+        self.page_healthy = false;
+        self.offline_recovery = false;
+        self.offline_epoch += 1;
         self.model.retire();
         browser.set_hidden(false);
         let id = if let Some(url) = destination {
@@ -530,9 +571,83 @@ impl Shell {
         cx.notify();
     }
 
+    fn enter_offline(&mut self, from_page: bool, cx: &mut Context<Self>) {
+        self.page_offline = from_page;
+        self.page_healthy = false;
+        if self.model.phase() != Phase::Failed(Failure::Offline) {
+            self.model
+                .apply(&Event::OfflinePage(true), &self.launch.policy);
+        }
+        self.status = None;
+        self.offline_recovery = true;
+        if let Some(browser) = &self.browser {
+            // Hide WebKit's error page or YouTube Music's cached offline promo;
+            // the shell shows its own offline screen.
+            browser.set_hidden(true);
+        }
+        self.report(if from_page {
+            "webview offline page"
+        } else {
+            "webview offline"
+        });
+        self.schedule_offline_retry(cx);
+        cx.notify();
+    }
+
+    fn probe_online(&mut self, destination: Option<Url>, cx: &mut Context<Self>) {
+        self.offline_epoch += 1;
+        let epoch = self.offline_epoch;
+        let view = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.entity().entity_id());
+        let home = self.launch.policy.home().clone();
+        cx.spawn(async move |shell, cx| {
+            let online = cx
+                .background_spawn(async move {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        connectivity::online(&home)
+                    }))
+                    .unwrap_or(false)
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                let same = shell
+                    .browser
+                    .as_ref()
+                    .map(|browser| browser.entity().entity_id())
+                    == view;
+                if !same || shell.offline_epoch != epoch {
+                    return;
+                }
+                if online {
+                    shell.offline_probe_failures = 0;
+                    if let Some(destination) = destination {
+                        shell.navigate(Some(destination), cx);
+                    } else {
+                        shell.load_recovery(cx);
+                    }
+                } else {
+                    shell.offline_probe_failures = shell.offline_probe_failures.saturating_add(1);
+                    if shell.offline_recovery && shell.offline_probe_failures >= 3 {
+                        // Never let an environment specific to the probe (for
+                        // example a system proxy) block the site forever.
+                        shell.offline_probe_failures = 0;
+                        shell.load_recovery(cx);
+                    } else {
+                        shell.enter_offline(false, cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn schedule_offline_retry(&mut self, cx: &mut Context<Self>) {
         let delay = self.offline_backoff.clamp(2, 10);
         self.offline_backoff = (delay * 2).min(10);
+        self.offline_epoch += 1;
+        let epoch = self.offline_epoch;
         let view = self
             .browser
             .as_ref()
@@ -547,15 +662,68 @@ impl Shell {
                     .as_ref()
                     .map(|browser| browser.entity().entity_id())
                     == view;
-                if same && shell.model.phase() == Phase::Failed(Failure::Offline) {
-                    shell.load_recovery(cx);
+                if same
+                    && shell.offline_epoch == epoch
+                    && shell.model.phase() == Phase::Failed(Failure::Offline)
+                {
+                    shell.probe_online(None, cx);
                 }
             });
         })
         .detach();
     }
 
+    fn schedule_recovery_confirmation(&mut self, cx: &mut Context<Self>) {
+        self.offline_epoch += 1;
+        let epoch = self.offline_epoch;
+        let view = self
+            .browser
+            .as_ref()
+            .map(|browser| browser.entity().entity_id());
+        let timer = cx.background_executor().timer(Duration::from_millis(600));
+        cx.spawn(async move |shell, cx| {
+            timer.await;
+            let _ = shell.update(cx, |shell, cx| {
+                let same = shell
+                    .browser
+                    .as_ref()
+                    .map(|browser| browser.entity().entity_id())
+                    == view;
+                if same
+                    && shell.offline_epoch == epoch
+                    && shell.offline_recovery
+                    && shell.model.phase() == Phase::Ready
+                    && !shell.page_offline
+                {
+                    shell.finish_offline_recovery(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_offline_recovery(&mut self, cx: &mut Context<Self>) {
+        self.offline_epoch += 1;
+        self.offline_recovery = false;
+        self.page_offline = false;
+        self.page_healthy = true;
+        self.offline_backoff = 2;
+        self.offline_probe_failures = 0;
+        if let Some(browser) = &self.browser {
+            browser.set_hidden(false);
+        }
+        self.report("webview online");
+        cx.notify();
+    }
+
     fn load_recovery(&mut self, cx: &mut Context<Self>) {
+        self.offline_epoch += 1;
+        self.offline_recovery = true;
+        self.page_offline = false;
+        self.page_healthy = false;
+        if let Some(browser) = &self.browser {
+            browser.set_hidden(true);
+        }
         let Some(browser) = &self.browser else { return };
         let current = browser.current_url();
         let url = if self.model.has_document() {
@@ -573,14 +741,15 @@ impl Shell {
 
     fn retry_offline(&mut self, cx: &mut Context<Self>) {
         self.offline_backoff = 2;
-        self.load_recovery(cx);
+        self.offline_probe_failures = 0;
+        self.probe_online(None, cx);
     }
 
     fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.removing_data {
             return;
         }
-        if self.model.phase() == Phase::Failed(Failure::Offline) {
+        if self.model.phase() == Phase::Failed(Failure::Offline) || self.offline_recovery {
             self.retry_offline(cx);
             return;
         }
@@ -632,6 +801,12 @@ impl Shell {
         self.attached = false;
         self.model = Model::new();
         self.external = None;
+        self.offline_epoch += 1;
+        self.offline_recovery = false;
+        self.offline_probe_failures = 0;
+        self.offline_backoff = 2;
+        self.page_offline = false;
+        self.page_healthy = false;
         if native_window(window)
             .is_some_and(|native| !native.isVisible() || native.isMiniaturized())
         {
@@ -1174,6 +1349,12 @@ fn fixture_commands(
                     let _ = window.update(cx, |shell, _, _| {
                         let attached = shell.browser.as_ref().is_some_and(Browser::attached);
                         shell.report_dynamic(format!("webview attached={attached}"));
+                    });
+                }
+                "hidden" => {
+                    let _ = window.update(cx, |shell, _, _| {
+                        let hidden = shell.browser.as_ref().is_some_and(Browser::is_hidden);
+                        shell.report_dynamic(format!("webview hidden={hidden}"));
                     });
                 }
                 "fullscreen" => {

@@ -64,6 +64,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
 
+    def do_HEAD(self):
+        status = self.server.probe_status if self.path == "/generate_204" else 404
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def do_GET(self):
         self.server.trace.record((self.path, self.headers.get("Cookie", "")))
         mode = self.server.mode
@@ -179,6 +186,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             self.wfile.write(b"ok")
+        elif self.path == "/offline-page":
+            if self.server.offline_page:
+                self.document(
+                    """
+                    <!doctype html>
+                    <html lang="en">
+                      <head><title>YouTube Music</title></head>
+                      <body>
+                        <ytmusic-background-promo-renderer
+                          icon-name="offline-no-content:offline-no-content">
+                        </ytmusic-background-promo-renderer>
+                      </body>
+                    </html>
+                    """
+                )
+            else:
+                self.document("<!doctype html><title>Music Window fixture</title><p>Online</p>")
         elif self.path == "/lyrics":
             self.document(
                 """
@@ -271,6 +295,8 @@ def server(port=0):
         http.trace = Trace()
         http.mode = "seed"
         http.seed = uuid4().hex
+        http.probe_status = 204
+        http.offline_page = False
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
@@ -493,12 +519,42 @@ def check_offline_recovery():
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
     with launch(f"http://127.0.0.1:{port}/start", uuid4()) as app:
-        app.expect("offline", source="webview")
+        offline = app.expect("offline", source="webview")
+        hidden = app.send("hidden")
+        app.trace.expect(hidden, lambda line: line == "webview hidden=true", "offline view hidden")
         with server(port) as http:
-            app.loaded()
+            app.loaded(offline)
             request(http, "/start")
+        app.expect("online", offline)
+        hidden = app.send("hidden")
+        app.trace.expect(
+            hidden, lambda line: line == "webview hidden=false", "recovered view visible"
+        )
         mark = app.send("visible")
         app.trace.expect(mark, lambda line: line == "webview attached=true", "recovered view")
+        app.quit()
+
+
+def check_offline_page_recovery(http):
+    http.offline_page = True
+    with launch(http.origin + "/offline-page", uuid4()) as app:
+        app.expect("attached")
+        app.loaded()
+        request(http, "/offline-page")
+        offline = app.expect("offline", source="webview")
+        hidden = app.send("hidden")
+        app.trace.expect(
+            hidden, lambda line: line == "webview hidden=true", "cached offline page hidden"
+        )
+        http.offline_page = False
+        app.loaded(offline)
+        app.expect("online", offline)
+        hidden = app.send("hidden")
+        app.trace.expect(
+            hidden, lambda line: line == "webview hidden=false", "cached offline page recovered"
+        )
+        if sum(1 for path, _ in http.trace.since(0) if path == "/offline-page") < 2:
+            raise RuntimeError("Cached offline page was not reloaded automatically")
         app.quit()
 
 
@@ -603,6 +659,8 @@ def main():
         check_data_controls(http)
     check_offline_recovery()
     with server() as http:
+        check_offline_page_recovery(http)
+    with server() as http:
         check_fullscreen(http)
     with server() as http:
         check_lyrics(http)
@@ -614,7 +672,7 @@ def main():
         check_in_app_sign_in(http)
     with server() as http:
         check_loading_glass(http)
-    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, native loader lifecycle, synced lyrics panel, fullscreen exit control, and offline auto-reconnect.")
+    print("Fixture passed: custom frame, navigation actions, in-app sign-in test and session persistence, blocked popup/redirect, window lifecycle, retry, Safari version, persistent stores, cache clear, profile deletion, unsupported-browser fallback, local audio and Space shortcut, hidden scrollbar chrome, HTTP cache reuse, native loader lifecycle, synced lyrics panel, fullscreen exit control, connectivity probe and cached offline-page auto-reconnect.")
 
 
 if __name__ == "__main__":
